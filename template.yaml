@@ -1,0 +1,169 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: LastMileIQ - Phase 1 delivery foundation
+Parameters:
+  DefaultSlotCapacity:
+    Type: Number
+    Default: 8
+    MinValue: 1
+  AllowedOrigin:
+    Type: String
+    Default: 'http://localhost:5173'
+    Description: Browser origin for CORS (no trailing slash)
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        ORDERS_TABLE: !Ref Orders
+        SLOTS_TABLE: !Ref Slots
+        EVENTS_TABLE: !Ref OrderEvents
+        FORECASTS_TABLE: !Ref Forecasts
+        DEFAULT_SLOT_CAPACITY: !Ref DefaultSlotCapacity
+Resources:
+  Orders:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: orderId, AttributeType: S}
+        - {AttributeName: date, AttributeType: S}
+        - {AttributeName: slotStart, AttributeType: S}
+      KeySchema:
+        - {AttributeName: orderId, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: DateSlotIndex
+          KeySchema:
+            - {AttributeName: date, KeyType: HASH}
+            - {AttributeName: slotStart, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+  Slots:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: date, AttributeType: S}
+        - {AttributeName: slotStart, AttributeType: S}
+      KeySchema:
+        - {AttributeName: date, KeyType: HASH}
+        - {AttributeName: slotStart, KeyType: RANGE}
+  OrderEvents:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: orderId, AttributeType: S}
+        - {AttributeName: eventId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: orderId, KeyType: HASH}
+        - {AttributeName: eventId, KeyType: RANGE}
+  Forecasts:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: locationCell, AttributeType: S}
+        - {AttributeName: hour, AttributeType: S}
+      KeySchema:
+        - {AttributeName: locationCell, KeyType: HASH}
+        - {AttributeName: hour, KeyType: RANGE}
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: LastMileIQWeb
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+  OwnersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: owner
+      UserPoolId: !Ref UserPool
+  AgentsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: agent
+      UserPoolId: !Ref UserPool
+  DeliveryApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowHeaders: [authorization, content-type]
+        AllowMethods: [GET, POST, OPTIONS]
+        MaxAge: 300
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${UserPool}'
+              audience:
+                - !Ref UserPoolClient
+  OrdersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/src/
+      Handler: handler.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource:
+                - !GetAtt Orders.Arn
+                - !Sub '${Orders.Arn}/index/DateSlotIndex'
+                - !GetAtt Slots.Arn
+                - !GetAtt OrderEvents.Arn
+      Events:
+        Create:
+          Type: HttpApi
+          Properties: {ApiId: !Ref DeliveryApi, Path: /orders, Method: POST}
+        Import:
+          Type: HttpApi
+          Properties: {ApiId: !Ref DeliveryApi, Path: /orders/import, Method: POST}
+        List:
+          Type: HttpApi
+          Properties: {ApiId: !Ref DeliveryApi, Path: /orders, Method: GET}
+        Detail:
+          Type: HttpApi
+          Properties: {ApiId: !Ref DeliveryApi, Path: '/orders/{id}', Method: GET}
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${DeliveryApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  OrdersTable:
+    Value: !Ref Orders
+  SlotsTable:
+    Value: !Ref Slots
+  EventsTable:
+    Value: !Ref OrderEvents
+  ForecastsTable:
+    Value: !Ref Forecasts

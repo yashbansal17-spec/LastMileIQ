@@ -1,0 +1,2 @@
+# boto3 is included in the Python 3.12 Lambda runtime.
+# No external Python dependencies are needed for Phase 1.
