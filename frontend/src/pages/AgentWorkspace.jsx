@@ -14,10 +14,8 @@ import { formatVisibility, normalizeRiskLevel } from '../utils/weatherFormat';
 
 export const FAILURE_REASONS = [
   { value: 'customer_unavailable', label: 'Customer unavailable' },
-  { value: 'incomplete_address', label: 'Incomplete or wrong address' },
-  { value: 'weather_unsafe', label: 'Severe weather / unsafe visibility' },
-  { value: 'customer_refused', label: 'Customer refused delivery' },
-  { value: 'access_restricted', label: 'Premises / gate inaccessible' },
+  { value: 'incorrect_address', label: 'Incorrect address' },
+  { value: 'heavy_fog', label: 'Heavy fog' },
 ];
 
 export default function AgentWorkspace({ activeTab = 'deliveries', dataSource = 'api', user }) {

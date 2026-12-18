@@ -22,6 +22,22 @@ from validation import InputError, iso_date
 LOG = logging.getLogger(__name__)
 
 
+def _orders_for_route(
+    orders: OrderRepositoryInterface, agent_id: str, day: str
+) -> tuple[list[dict[str, Any]], int]:
+    """Include active unassigned deliveries so owners can plan them before assigning an agent."""
+    assigned = orders.list_by_agent(agent_id, day)
+    assigned_ids = {item.get("orderId") for item in assigned}
+    unassigned = [
+        item
+        for item in orders.list_by_date(day)
+        if not item.get("agentId")
+        and item.get("status") in {"pending", "dispatched"}
+        and item.get("orderId") not in assigned_ids
+    ]
+    return assigned + unassigned, len(unassigned)
+
+
 def _enrich_stops_with_forecasts(
     orders: list[dict[str, Any]],
     forecasts: ForecastRepositoryInterface,
@@ -87,8 +103,13 @@ class LocalHaversineRouteService(RouteServiceInterface):
         except ValueError as exc:
             raise InputError(f"Invalid depot coordinates: {exc}") from exc
 
-        assigned = self.orders.list_by_agent(agent_id, clean_day)
+        assigned, unassigned_count = _orders_for_route(self.orders, agent_id, clean_day)
         stops, skipped, pre_warnings = _enrich_stops_with_forecasts(assigned, self.forecasts)
+        if unassigned_count:
+            pre_warnings.insert(
+                0,
+                f"Route includes {unassigned_count} unassigned active delivery(ies); assign them to an agent after planning."
+            )
         points = [(d_lat, d_lng)] + [(s["lat"], s["lng"]) for s in stops]
         matrix = build_haversine_matrix(points) if stops else [[0.0]]
 
@@ -230,8 +251,13 @@ class AwsLocationRouteService(RouteServiceInterface):
         except ValueError as exc:
             raise InputError(f"Invalid depot coordinates: {exc}") from exc
 
-        assigned = self.orders.list_by_agent(agent_id, clean_day)
+        assigned, unassigned_count = _orders_for_route(self.orders, agent_id, clean_day)
         stops, skipped, pre_warnings = _enrich_stops_with_forecasts(assigned, self.forecasts)
+        if unassigned_count:
+            pre_warnings.insert(
+                0,
+                f"Route includes {unassigned_count} unassigned active delivery(ies); assign them to an agent after planning."
+            )
         points = [(d_lat, d_lng)] + [(s["lat"], s["lng"]) for s in stops]
 
         fallback_used = False

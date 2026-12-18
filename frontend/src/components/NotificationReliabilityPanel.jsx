@@ -188,7 +188,12 @@ export default function NotificationReliabilityPanel({
               <button
                 type="button"
                 className="danger-btn"
-                disabled={busy}
+                disabled={busy || notificationsData?.allowDemoForcedFailure === false}
+                title={
+                  notificationsData?.allowDemoForcedFailure === false
+                    ? 'Set ALLOW_DEMO_FORCED_FAILURE=true on backend to enable forced DLQ failure'
+                    : 'Trigger a synthetic demo-only forced failure'
+                }
                 onClick={onTriggerDemoFailure}
               >
                 Simulate Demo Failure
@@ -210,6 +215,11 @@ export default function NotificationReliabilityPanel({
                 {loading ? 'Refreshing…' : 'Refresh Events'}
               </button>
             </div>
+            {notificationsData?.allowDemoForcedFailure === false && (
+              <small className="hint">
+                Demo forced failure is disabled by backend config (<code>ALLOW_DEMO_FORCED_FAILURE=false</code>).
+              </small>
+            )}
           </div>
         </div>
       </section>

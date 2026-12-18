@@ -17,7 +17,14 @@ import {
   submitRescheduleFallback,
   todayIST,
 } from '../adapters/localFallbackStore';
-import { createOrdersAdapter, getDataSource } from '../adapters/ordersAdapter';
+import {
+  createOrdersAdapter,
+  getDataSource,
+  normalizeNotificationsResponse,
+  normalizeReschedulePortal,
+  normalizeRouteResponse,
+  normalizeWeatherResponse,
+} from '../adapters/ordersAdapter';
 import {
   classifyForecastState,
   computeNotificationCounts,
@@ -468,5 +475,63 @@ describe('ordersAdapter (/api/orders*, /api/weather, /api/simulate)', () => {
       status: 403,
       message: 'Owner access required',
     });
+  });
+
+  it('normalizes Person 1 FastAPI schemas for weather, reschedule, notifications, and routes', () => {
+    expect(
+      normalizeRiskProvider({ provider: 'aws', backend: 'aws_lambda', isAws: true }, 'api').label,
+    ).toBe('AWS Lambda');
+    expect(
+      normalizeRiskProvider({ provider: 'local', backend: 'local_rule_engine', isAws: false }, 'api').label,
+    ).toBe('Local risk engine');
+
+    const weather = normalizeWeatherResponse({
+      forecasts: [
+        {
+          locationCell: '27.18,78.01',
+          hour: '2026-12-20T09:00',
+          visibilityM: 160,
+          source: 'simulated',
+          isSimulated: true,
+          isStale: false,
+          fetchedAt: '2026-12-20T08:00:00Z',
+        },
+      ],
+      riskProvider: { provider: 'aws', backend: 'aws_lambda', isAws: true, functionName: 'risk-fn' },
+    });
+    expect(weather.source).toBe('simulated');
+    expect(weather.lambdaFunctionName).toBe('risk-fn');
+
+    const portal = normalizeReschedulePortal({
+      orderId: 'o1',
+      tokenExpiresAt: '2026-12-21T00:00:00Z',
+      recommendations: [{ date: '2026-12-20', slotStart: '15:00', reason: 'Clear sky' }],
+    });
+    expect(portal.tokenExpiry).toBe('2026-12-21T00:00:00Z');
+    expect(portal.recommendedSlots[0].reasons).toEqual(['Clear sky']);
+
+    const notif = normalizeNotificationsResponse({
+      provider: 'aws',
+      isAws: true,
+      awsMetrics: { dlqVisible: 2, queueVisible: 5, dlqAlarmState: 'ALARM' },
+      items: [{ id: 'n1', deliveryStatus: 'retrying', forceFail: true, payload: { risk: 'high' } }],
+      dlqItems: [{ id: 'd1' }],
+    });
+    expect(notif.dlqMetrics.approximateNumberOfMessages).toBe(2);
+    expect(notif.dlqMetrics.alarmState).toBe('ALARM');
+    expect(notif.items[0].risk).toBe('high');
+
+    const route = normalizeRouteResponse({
+      date: '2026-12-20',
+      distanceType: 'road_network_matrix',
+      isAws: true,
+      totalDistanceKm: 12.4,
+      estimatedTotalMinutes: 34,
+      orderedStops: [{ sequence: 1, orderId: 'o1', estimatedFogDelayMinutes: 5, lateRiskWarning: 'Fog' }],
+    });
+    expect(route.isRoadRoute).toBe(true);
+    expect(route.distanceKm).toBe(12.4);
+    expect(route.stops[0].fogDelayMinutes).toBe(5);
+    expect(route.stops[0].warning).toBe('Fog');
   });
 });

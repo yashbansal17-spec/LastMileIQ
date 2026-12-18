@@ -202,7 +202,24 @@ class DynamoDBOrderRepository(OrderRepositoryInterface):
         return None
 
     def list_by_agent(self, agent_id: str, day: str | None = None) -> list[dict[str, Any]]:
-        return []
+        # The deployed table has a date index, but no agent index. Read the
+        # requested day's rows and filter by their assigned agent ID.
+        if day:
+            orders = self._repo.list_by_date(day)
+        else:
+            from boto3.dynamodb.conditions import Attr
+
+            table = self._repo.db.Table(self._repo.orders)
+            query = {"FilterExpression": Attr("agentId").eq(agent_id)}
+            orders = []
+            while True:
+                page = table.scan(**query)
+                orders.extend(page.get("Items", []))
+                if not page.get("LastEvaluatedKey"):
+                    break
+                query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+            return orders
+        return [order for order in orders if order.get("agentId") == agent_id]
 
     def apply_agent_sync_event(
         self,

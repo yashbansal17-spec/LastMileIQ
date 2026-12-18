@@ -801,6 +801,13 @@ small {
   flex-wrap: wrap;
 }
 
+.assign-select {
+  width: auto;
+  min-width: 125px;
+  padding: 0.3rem 0.45rem;
+  font-size: 0.78rem;
+}
+
 .reschedule-link-banner {
   border-color: #9ecfc6;
   background: #f1faf7;

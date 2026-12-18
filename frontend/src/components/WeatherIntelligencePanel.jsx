@@ -22,6 +22,7 @@ export default function WeatherIntelligencePanel({
   availableHours = [],
   onSimulate,
   onReset,
+  onRefreshWeather,
 }) {
   const [visibilityM, setVisibilityM] = useState(150);
   const [locationCell, setLocationCell] = useState('ALL');
@@ -222,6 +223,16 @@ export default function WeatherIntelligencePanel({
             >
               Reset to Live Weather
             </button>
+            {onRefreshWeather && (
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={onRefreshWeather}
+              >
+                Refresh Open-Meteo
+              </button>
+            )}
           </div>
         </form>
       </div>

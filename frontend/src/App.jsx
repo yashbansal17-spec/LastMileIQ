@@ -60,8 +60,10 @@ function AuthenticatedApp() {
   async function quickDemoLogin(username, role) {
     setSubmitting(true);
     setError('');
+    const demoPassword =
+      role === 'agent' ? 'AgentDemo!2026' : 'OwnerDemo!2026';
     try {
-      const signedIn = await authApi.login(username, 'demo-pass', role);
+      const signedIn = await authApi.login(username, demoPassword, role);
       setUser(signedIn);
       setActiveTab(signedIn.role === 'agent' ? 'deliveries' : 'overview');
     } catch (err) {
