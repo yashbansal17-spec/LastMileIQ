@@ -1,50 +1,91 @@
-import { getStoredToken, setStoredToken } from './auth.js';
+/**
+ * Centralized API service for LastMileIQ.
+ * All endpoints use relative /api URLs proxied by Vite to http://localhost:8000:
+ *   POST /api/auth/login
+ *   POST /api/auth/logout
+ *   GET  /api/auth/me
+ *   POST /api/orders
+ *   POST /api/orders/import
+ *   GET  /api/orders
+ *   POST /api/orders/{id}/reschedule-link
+ *   GET  /api/weather
+ *   POST /api/simulate
+ *   GET  /api/reschedule/{id}?token=...
+ *   POST /api/reschedule/{id}
+ *   GET  /api/agent/orders?date=...
+ *   POST /api/sync
+ *   GET  /api/notifications?date=...
+ *   POST /api/notifications/test-failure
+ *   POST /api/notifications/replay-dlq
+ *   POST /api/routes/plan
+ */
+import {
+  ApiError,
+  classifyRescheduleErrorCode,
+  defaultOrdersAdapter,
+  getDataSource,
+  login,
+  session,
+  signOut,
+  subscribeDataSource,
+} from './adapters/ordersAdapter';
 
-const base = (import.meta.env?.VITE_API_BASE || '/api').replace(/\/$/, '');
+export { ApiError, classifyRescheduleErrorCode, getDataSource, subscribeDataSource };
 
-async function request(path, options = {}, { auth = true } = {}) {
-  const headers = { 'Content-Type': 'application/json', ...options.headers };
-  if (auth) {
-    const token = getStoredToken();
-    if (!token) throw new Error('Please sign in again.');
-    headers.Authorization = `Bearer ${token}`;
-  }
+export const authApi = {
+  login,
+  logout: signOut,
+  me: session,
+};
 
-  const res = await fetch(base + path, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
+export const ordersApi = {
+  list: (day, options) => defaultOrdersAdapter.listOrders(day, options),
+  get: (id) => defaultOrdersAdapter.getOrder(id),
+  create: (payload, idempotencyKey) => defaultOrdersAdapter.createOrder(payload, idempotencyKey),
+  importCsv: (csv, sample, idempotencyKey) =>
+    defaultOrdersAdapter.importOrders(csv, sample, idempotencyKey),
+};
 
-  if (res.status === 401 && auth) {
-    setStoredToken(null);
-  }
-  if (!res.ok) {
-    throw new Error(
-      [
-        data.error || data.message || `Request failed (${res.status})`,
-        ...(data.rows || []).map((row) => `Row ${row.row}: ${row.error}`),
-      ].join('\n')
-    );
-  }
-  return data;
-}
+export const weatherApi = {
+  get: (params) => defaultOrdersAdapter.getWeather(params),
+  simulate: (payload) => defaultOrdersAdapter.simulateFog(payload),
+};
 
-export const getHealth = () => request('/health', {}, { auth: false });
-export const listOrders = (day) => request('/orders?date=' + encodeURIComponent(day));
-export const getOrder = (id) => request('/orders/' + encodeURIComponent(id));
-export const createOrder = (payload) =>
-  request('/orders', { method: 'POST', body: JSON.stringify(payload) });
-export const importOrders = (csv, sample) =>
-  request('/orders/import', { method: 'POST', body: JSON.stringify({ csv, sample }) });
-export const getWeather = (day, refresh = false) =>
-  request(
-    `/weather?date=${encodeURIComponent(day)}${refresh ? '&refresh=true' : ''}`
-  );
-export const refreshWeather = (day) =>
-  request(`/weather/refresh?date=${encodeURIComponent(day)}`, { method: 'POST' });
-export const simulateWeather = (payload) =>
-  request('/simulate', { method: 'POST', body: JSON.stringify(payload) });
-export const createRescheduleLink = (orderId) =>
-  request(`/orders/${encodeURIComponent(orderId)}/reschedule-link`, { method: 'POST' });
-export const getRescheduleOptions = (orderId, token) =>
-  request(`/reschedule/${encodeURIComponent(orderId)}?token=${encodeURIComponent(token)}`, {}, { auth: false });
-export const submitRescheduleAction = (orderId, payload) =>
-  request(`/reschedule/${encodeURIComponent(orderId)}`, { method: 'POST', body: JSON.stringify(payload) }, { auth: false });
+export const rescheduleApi = {
+  createLink: (orderId) => defaultOrdersAdapter.generateRescheduleLink(orderId),
+  getPortal: (orderId, token) => defaultOrdersAdapter.getReschedulePortal(orderId, token),
+  submit: (orderId, payload) => defaultOrdersAdapter.submitReschedule(orderId, payload),
+};
+
+export const agentApi = {
+  listAssigned: (day) => defaultOrdersAdapter.listAgentOrders(day),
+  sync: (events) => defaultOrdersAdapter.syncAgentEvents(events),
+};
+
+export const notificationsApi = {
+  list: (params) => defaultOrdersAdapter.listNotifications(params),
+  triggerDemoFailure: (payload) => defaultOrdersAdapter.triggerDemoNotificationFailure(payload),
+  replayDlq: (payload) => defaultOrdersAdapter.replayDlqNotifications(payload),
+};
+
+export const routesApi = {
+  plan: (payload) => defaultOrdersAdapter.planRoute(payload),
+};
+
+export const listOrders = ordersApi.list;
+export const getOrder = ordersApi.get;
+export const createOrder = ordersApi.create;
+export const importOrders = ordersApi.importCsv;
+export const getWeather = weatherApi.get;
+export const simulateFog = weatherApi.simulate;
+export const generateRescheduleLink = rescheduleApi.createLink;
+export const getReschedulePortal = rescheduleApi.getPortal;
+export const submitReschedule = rescheduleApi.submit;
+export const listAgentOrders = agentApi.listAssigned;
+export const syncAgentEvents = agentApi.sync;
+export const listNotifications = notificationsApi.list;
+export const triggerDemoNotificationFailure = notificationsApi.triggerDemoFailure;
+export const replayDlqNotifications = notificationsApi.replayDlq;
+export const planRoute = routesApi.plan;
+export const probeBackend = () => defaultOrdersAdapter.probeBackend();
+export const resetLocalFallback = (options) => defaultOrdersAdapter.resetLocalFallback(options);
