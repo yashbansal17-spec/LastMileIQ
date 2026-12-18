@@ -53,6 +53,11 @@ MIGRATIONS: list[tuple[str, str, dict[str, list[tuple[str, str]]]]] = [
             ],
         },
     ),
+    (
+        "2026_12_phase5_notifications_idempotency",
+        "Create notifications outbox/queue, notification_dlq, and idempotency_keys tables",
+        {},
+    ),
 ]
 
 

@@ -85,6 +85,42 @@ npm test
      ```
   4. Configure local AWS CLI/SSO credentials (`aws sso login --profile lastmileiq` + `$env:AWS_PROFILE="lastmileiq"`) and restart `backend/run_local.py`. Responses will report `executedOn: "aws_lambda"` (`isAws: true`), or `executedOn: "local_fallback"` (`fallbackUsed: true`) if Lambda invocation fails.
 
+### 5. Phase 5: Reliable Notifications & AWS SQS / Lambda / SNS / DLQ
+
+#### Local Mode (default, no AWS credentials required)
+- `NOTIFICATION_PROVIDER=local` uses a durable SQLite outbox (`notifications`) and background worker (`notification_outbox_worker`) with 3-attempt retries and a local DLQ (`notification_dlq`), explicitly marked `isSimulated: true` and `awsMetrics: null`.
+- `Idempotency-Key` headers on `POST /api/orders` and `POST /api/orders/import` prevent duplicate order creation and slot double-booking (`X-Idempotent-Replay: true` on matching retry; `409` on payload mismatch).
+
+#### Actual AWS SQS + Lambda + SNS + DLQ Deployment & Verification
+1. Deploy with a test email address (`TestEmailAddress`) and optionally `AllowDemoForcedFailure=true` in non-production demo stacks:
+   ```powershell
+   $env:SAM_CLI_TELEMETRY="0"
+   sam validate --lint
+   sam build
+   sam deploy --parameter-overrides TestEmailAddress=you@example.com AllowDemoForcedFailure=true
+   ```
+2. **Confirm the SNS email subscription**: check your inbox (`you@example.com`) for the AWS Notifications confirmation email and click **Confirm subscription** before testing delivery.
+3. Read CloudFormation outputs (`NotificationQueueUrl`, `NotificationDLQUrl`, `NotificationDLQAlarmName`, `NotificationTopicArn`) and configure `backend/.env` (never commit AWS credentials):
+   ```dotenv
+   NOTIFICATION_PROVIDER=aws
+   NOTIFICATION_QUEUE_URL=<NotificationQueueUrl>
+   NOTIFICATION_DLQ_URL=<NotificationDLQUrl>
+   NOTIFICATION_DLQ_ALARM_NAME=<NotificationDLQAlarmName>
+   ENABLE_AWS_CLOUDWATCH=true
+   ALLOW_DEMO_FORCED_FAILURE=true
+   AWS_REGION=ap-south-1
+   ```
+4. **Least-privilege IAM**: `NotificationWorkerFunction` only grants `sns:Publish` on `NotificationTopic` and `dynamodb:PutItem` on `NotificationDedupe` (plus SAM's SQS trigger permissions). Your local backend runtime identity only needs `sqs:SendMessage` on `NotificationQueue`, `sqs:GetQueueAttributes` on `NotificationQueue`/`NotificationDLQ`, and `cloudwatch:DescribeAlarms` on `NotificationDLQAlarm`.
+5. **Verify SNS delivery & DLQ redrive**:
+   - Call `POST /api/notifications/test` with `{"eventType":"high_risk_detected","orderId":"demo-1","forceFail":false}` -> verify email arrives via SNS and CloudWatch logs show `notification_sns_published` (without PII).
+   - Call `POST /api/notifications/test` with `{"eventType":"high_risk_detected","orderId":"demo-dlq","forceFail":true}` -> SQS retries `NotificationWorkerFunction` 3 times (`maxReceiveCount=3`) and redrives the message to `NotificationDLQ`, triggering `NotificationDLQAlarm` (`GET /api/notifications` shows live `awsMetrics.dlqVisible >= 1`).
+
+#### Moto Optional Adapter Tests
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest backend/tests -v
+```
+
 ---
 
 ## AWS SAM Deployment Reference (Optional / Progressive AWS Mode)

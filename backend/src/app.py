@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint assembling configuration, services, scheduler, and routers."""
+"""FastAPI application entrypoint assembling configuration, services, workers, and routers."""
 from __future__ import annotations
 
 import logging
@@ -19,12 +19,22 @@ from config import Settings
 from repositories import (
     ConcurrencyConflict,
     ExpiredRescheduleToken,
+    IdempotencyConflict,
     InvalidRescheduleState,
     InvalidRescheduleToken,
     OrderNotFound,
 )
 from repository import SlotFull
-from routers import agent_router, auth_router, health_router, orders_router, reschedule_router, weather_router
+from routers import (
+    agent_router,
+    auth_router,
+    health_router,
+    notifications_router,
+    orders_router,
+    reschedule_router,
+    routes_router,
+    weather_router,
+)
 from services.interfaces import AuthenticationError
 from services.registry import build_registry
 from validation import InputError
@@ -40,28 +50,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         scheduler = None
-        if cfg.enable_weather_scheduler:
+        if cfg.enable_weather_scheduler or cfg.enable_notification_worker:
             from apscheduler.schedulers.background import BackgroundScheduler
 
             scheduler = BackgroundScheduler(timezone="Asia/Kolkata")
-            scheduler.add_job(
-                registry.weather.refresh_for_pending_orders,
-                trigger="interval",
-                minutes=cfg.weather_refresh_minutes,
-                id="hourly_weather_refresh",
-                replace_existing=True,
-                max_instances=1,
-            )
+            if cfg.enable_weather_scheduler:
+                scheduler.add_job(
+                    registry.weather.refresh_for_pending_orders,
+                    trigger="interval",
+                    minutes=cfg.weather_refresh_minutes,
+                    id="hourly_weather_refresh",
+                    replace_existing=True,
+                    max_instances=1,
+                )
+            if cfg.enable_notification_worker:
+                scheduler.add_job(
+                    registry.notifications.process_pending,
+                    trigger="interval",
+                    seconds=cfg.notification_worker_interval_seconds,
+                    id="notification_outbox_worker",
+                    replace_existing=True,
+                    max_instances=1,
+                )
             scheduler.start()
             application.state.scheduler = scheduler
-            LOG.info("Started APScheduler hourly weather refresh (%d min interval)", cfg.weather_refresh_minutes)
+            LOG.info("Started APScheduler background jobs")
         try:
             yield
         finally:
             if scheduler is not None and scheduler.running:
                 scheduler.shutdown(wait=False)
 
-    app = FastAPI(title="LastMileIQ API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="LastMileIQ API", version="0.5.0", lifespan=lifespan)
     app.state.registry = registry
     app.state.scheduler = None
 
@@ -70,7 +90,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=cfg.allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["authorization", "content-type"],
+        allow_headers=["authorization", "content-type", "idempotency-key"],
+        expose_headers=["x-idempotent-replay"],
     )
 
     @app.exception_handler(InputError)
@@ -109,6 +130,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def handle_concurrency_conflict(_request: Request, exc: ConcurrencyConflict) -> JSONResponse:
         return JSONResponse(status_code=409, content={"error": str(exc)})
 
+    @app.exception_handler(IdempotencyConflict)
+    async def handle_idempotency_conflict(_request: Request, exc: IdempotencyConflict) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"error": str(exc)})
+
     @app.exception_handler(AuthenticationError)
     async def handle_auth_error(_request: Request, exc: AuthenticationError) -> JSONResponse:
         return JSONResponse(status_code=401, content={"error": str(exc)})
@@ -134,6 +159,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(weather_router)
     app.include_router(reschedule_router)
     app.include_router(agent_router)
+    app.include_router(notifications_router)
+    app.include_router(routes_router)
 
     return app
 

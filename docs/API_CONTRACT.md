@@ -55,6 +55,32 @@ Phase 4 rules:
 - `fail` increments `failedAttempts`, flags `incompleteAddress` when `Incorrect address`, recalculates risk via the active risk engine, and issues an expiring customer reschedule link (`rescheduleOffered: true`, `rescheduleUrl`, `rescheduleExpiresAt`).
 - Each sync event is deduplicated by `(orderId, eventId)` and guarded by `expectedVersion` in a single SQLite transaction; outcomes are `applied`, `duplicate`, `conflict`, or `rejected`.
 
+## Phase 5 Notifications, Outbox & Idempotency routes
+| Method | Local Endpoint | Auth | Request | Success |
+|---|---|---|---|---|
+| POST | /api/orders | Owner | Optional `Idempotency-Key` header | `201 order` (`X-Idempotent-Replay: true` on replay; `409` on payload mismatch) |
+| POST | /api/orders/import | Owner | Optional `Idempotency-Key` header | `200 {created,orderIds,errors}` (`409` on payload mismatch) |
+| GET | /api/notifications?limit=50 | Owner | - | `200 {provider,backend,isAws,isSimulated,label,counts,items,dlqItems,awsMetrics,awsMetricsNote}` |
+| POST | /api/notifications/process | Owner | - | `200 {provider,isAws,isSimulated,outbox,...}` |
+| POST | /api/notifications/test | Owner | `{orderId?,eventType?,forceFail?}` | `200 {notification,provider,isAws,isSimulated}` |
+| POST | /api/notifications/dlq/{dlq_id}/replay | Owner | - | `200 {notification}` |
+
+Phase 5 reliability notes:
+- Durable SQLite outbox (`notifications`) records every `high_risk_detected` and `reschedule_opportunity` event before publishing; failed publishes are marked `publish_failed` and retried by `recover_outbox`.
+- Local mode (`NOTIFICATION_PROVIDER=local`) explicitly marks `isSimulated: true`, retries up to 3 times, moves exhausted items to `notification_dlq`, and sets `awsMetrics: null`.
+- AWS mode (`NOTIFICATION_PROVIDER=aws`) sends messages to SQS (`maxReceiveCount=3` -> `NotificationDLQ`), processed by `NotificationWorkerFunction` (`ReportBatchItemFailures` + DynamoDB conditional `dedupeKey` + SNS publish). Because SQS Standard and SNS provide at-least-once delivery, a narrow duplicate window remains if the worker crashes after `sns:Publish` before the DynamoDB/SQS acknowledgement completes; downstream SNS subscribers should treat notifications as idempotent.
+
+## Phase 6 Weather-Aware Route Optimization routes
+| Method | Local Endpoint | Auth | Request | Success |
+|---|---|---|---|---|
+| POST | /api/routes/plan | Owner | `{date,agentId?,agentUsername?,depotLat?,depotLng?,slotDurationMinutes?,averageSpeedKmh?,serviceMinutesPerStop?}` | `200 {date,agentId,agentUsername,depot,source,distanceType,isAws,fallbackUsed,etaDisclaimer,totalStops,totalDistanceKm,estimatedTravelMinutes,estimatedFogDelayMinutes,estimatedTotalMinutes,orderedStops,warnings,algorithm}` |
+
+Phase 6 rules:
+- Default `ROUTE_PROVIDER=local` uses straight-line Haversine distance (`distanceType: "straight_line_haversine"`, `source: "local_haversine"`, `isAws: false`) with zero AWS credentials.
+- Optional `ROUTE_PROVIDER=aws` uses Amazon Location Service `CalculateRouteMatrix` (`distanceType: "road_network_matrix"`) with explicit fallback to Haversine (`local_haversine_fallback`) when `ROUTE_AWS_ALLOW_FALLBACK=true`.
+- Orders are grouped chronologically by `slotStart`, ordered via Nearest Neighbour, and improved via 2-opt within each slot group to preserve delivery time windows.
+- Fog delay estimates (`<200m` = +15 min, `200–500m` = +7 min, `>500m` = +0 min) are heuristic estimates clearly distinguished from live road traffic.
+
 Note: AWS API Gateway Lambda handler (`backend/src/handler.py`) continues to support `/orders`, `/orders/import`, and `/orders/{id}` with Cognito JWT claims.
 
 CSV header names exactly: `name,contact,address,lat,lng,date,slotStart`. Coordinates must be decimal numeric in appropriate bounds. Maximum 50 data rows. CSV validation rejects entire upload before writing; runtime failures can be partial.

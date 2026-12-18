@@ -10,23 +10,29 @@ from db import create_engine_and_session, init_db
 from repositories import (
     DynamoDBOrderRepository,
     ForecastRepositoryInterface,
+    IdempotencyRepositoryInterface,
+    NotificationRepositoryInterface,
     OrderRepositoryInterface,
     SQLiteForecastRepository,
+    SQLiteIdempotencyRepository,
+    SQLiteNotificationRepository,
     SQLiteOrderRepository,
     SQLiteUserRepository,
+    UserRepositoryInterface,
 )
 from services.agent_service import AgentSyncService
 from services.auth_service import CognitoAuthPlaceholder, LocalAuthService
-from services.fallback_services import LocalNotificationFallbackService, LocalRouteFallbackService
 from services.interfaces import (
     AuthServiceInterface,
     NotificationServiceInterface,
     RiskServiceInterface,
     RouteServiceInterface,
 )
+from services.notification_service import AwsNotificationService, LocalNotificationService
 from services.order_service import OrderService
 from services.reschedule_service import RescheduleService
 from services.risk_service import AwsLambdaRiskService, LocalRiskService
+from services.route_service import AwsLocationRouteService, LocalHaversineRouteService
 from services.weather_service import WeatherService
 
 LOG = logging.getLogger(__name__)
@@ -39,6 +45,9 @@ class ServiceRegistry:
     settings: Settings
     orders_repo: OrderRepositoryInterface
     forecasts_repo: ForecastRepositoryInterface
+    users_repo: UserRepositoryInterface
+    notifications_repo: NotificationRepositoryInterface
+    idempotency_repo: IdempotencyRepositoryInterface
     auth: AuthServiceInterface
     orders: OrderService
     risk: RiskServiceInterface
@@ -52,18 +61,27 @@ class ServiceRegistry:
         return {
             "mode": self.settings.app_mode,
             "adapters": {
-                "storage": {"backend": self.orders_repo.mode_label, "isAws": self.orders_repo.is_aws},
-                "auth": {"backend": self.auth.mode_label, "isAws": self.auth.is_aws},
-                "risk": {"backend": self.risk.mode_label, "isAws": self.risk.is_aws},
-                "notifications": {"backend": self.notifications.mode_label, "isAws": self.notifications.is_aws},
-                "routes": {"backend": self.routes.mode_label, "isAws": self.routes.is_aws},
+                "storage": {"backend": self.orders_repo.mode_label, "isAws": self.orders_repo.is_aws, "isSimulated": False},
+                "auth": {"backend": self.auth.mode_label, "isAws": self.auth.is_aws, "isSimulated": False},
+                "risk": {"backend": self.risk.mode_label, "isAws": self.risk.is_aws, "isSimulated": False},
+                "notifications": {
+                    "backend": self.notifications.mode_label,
+                    "isAws": self.notifications.is_aws,
+                    "isSimulated": self.notifications.is_simulated,
+                },
+                "routes": {
+                    "backend": self.routes.mode_label,
+                    "isAws": self.routes.is_aws,
+                    "isSimulated": not self.routes.is_aws,
+                },
             },
             "awsEnabled": {
                 "dynamodb": self.orders_repo.is_aws,
                 "cognito": self.auth.is_aws,
                 "lambdaRisk": self.risk.is_aws,
-                "sqsSns": self.settings.enable_aws_sqs_sns and self.notifications.is_aws,
-                "cloudwatch": self.settings.enable_aws_cloudwatch,
+                "sqsSns": self.notifications.is_aws,
+                "location": self.routes.is_aws,
+                "cloudwatch": self.notifications.is_aws and self.settings.enable_aws_cloudwatch,
             },
         }
 
@@ -82,6 +100,8 @@ def build_registry(settings: Settings) -> ServiceRegistry:
 
     forecasts_repo: ForecastRepositoryInterface = SQLiteForecastRepository(session_factory)
     user_repo = SQLiteUserRepository(session_factory)
+    notifications_repo: NotificationRepositoryInterface = SQLiteNotificationRepository(session_factory)
+    idempotency_repo: IdempotencyRepositoryInterface = SQLiteIdempotencyRepository(session_factory)
 
     if settings.auth_mode == "cognito":
         auth_service: AuthServiceInterface = CognitoAuthPlaceholder()
@@ -111,18 +131,56 @@ def build_registry(settings: Settings) -> ServiceRegistry:
     else:
         raise ValueError(f"Unsupported RISK_PROVIDER: {settings.risk_provider}")
 
-    notification_service = LocalNotificationFallbackService()
-    route_service = LocalRouteFallbackService()
+    if settings.notification_provider in {"aws", "aws_sqs"}:
+        notification_service: NotificationServiceInterface = AwsNotificationService(
+            repo=notifications_repo,
+            queue_url=settings.notification_queue_url,
+            dlq_url=settings.notification_dlq_url,
+            dlq_alarm_name=settings.notification_dlq_alarm_name,
+            region_name=settings.aws_region,
+            timeout_seconds=settings.notification_aws_timeout_seconds,
+            max_attempts=settings.notification_max_attempts,
+            enable_cloudwatch=settings.enable_aws_cloudwatch,
+            allow_demo_forced_failure=settings.allow_demo_forced_failure,
+            force_failure_env=settings.force_notification_failure,
+        )
+    elif settings.notification_provider == "local":
+        notification_service = LocalNotificationService(
+            repo=notifications_repo,
+            max_attempts=settings.notification_max_attempts,
+            retry_delay_seconds=settings.notification_retry_delay_seconds,
+            allow_demo_forced_failure=settings.allow_demo_forced_failure,
+            force_failure_env=settings.force_notification_failure,
+        )
+    else:
+        raise ValueError(f"Unsupported NOTIFICATION_PROVIDER: {settings.notification_provider}")
+
+    if settings.route_provider in {"aws", "aws_location"}:
+        route_service: RouteServiceInterface = AwsLocationRouteService(
+            orders=orders_repo,
+            forecasts=forecasts_repo,
+            calculator_name=settings.route_calculator_name,
+            region_name=settings.aws_region,
+            timeout_seconds=settings.route_aws_timeout_seconds,
+            allow_fallback=settings.route_aws_allow_fallback,
+        )
+    elif settings.route_provider == "local":
+        route_service = LocalHaversineRouteService(orders=orders_repo, forecasts=forecasts_repo)
+    else:
+        raise ValueError(f"Unsupported ROUTE_PROVIDER: {settings.route_provider}")
+
     order_service = OrderService(
         orders=orders_repo,
         notifications=notification_service,
         forecasts=forecasts_repo,
         risk=risk_service,
+        idempotency=idempotency_repo,
     )
     weather_service = WeatherService(
         forecasts=forecasts_repo,
         orders=orders_repo,
         risk=risk_service,
+        notifications=notification_service,
         open_meteo_url=settings.open_meteo_url,
         timeout_seconds=settings.weather_timeout_seconds,
         forecast_ttl_seconds=settings.forecast_ttl_seconds,
@@ -149,6 +207,9 @@ def build_registry(settings: Settings) -> ServiceRegistry:
         settings=settings,
         orders_repo=orders_repo,
         forecasts_repo=forecasts_repo,
+        users_repo=user_repo,
+        notifications_repo=notifications_repo,
+        idempotency_repo=idempotency_repo,
         auth=auth_service,
         orders=order_service,
         risk=risk_service,

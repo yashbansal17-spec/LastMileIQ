@@ -10,6 +10,17 @@ Parameters:
     Type: String
     Default: 'http://localhost:5173'
     Description: Browser origin for CORS (no trailing slash)
+  TestEmailAddress:
+    Type: String
+    Default: ''
+    Description: Optional confirmed test email address for SNS notifications
+  AllowDemoForcedFailure:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Disabled by default; enables demo-only forced failure for SQS DLQ testing
+Conditions:
+  HasTestEmail: !Not [!Equals [!Ref TestEmailAddress, '']]
 Globals:
   Function:
     Runtime: python3.12
@@ -160,6 +171,88 @@ Resources:
       Timeout: 10
       MemorySize: 128
       Description: Deterministic weather-aware delivery risk scoring Lambda
+  NotificationDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-notification-dlq'
+      MessageRetentionPeriod: 1209600
+  NotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-notification-queue'
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationDLQ.Arn
+        maxReceiveCount: 3
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-notifications'
+  NotificationTestEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasTestEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref TestEmailAddress
+  NotificationDedupe:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: dedupeKey, AttributeType: S}
+      KeySchema:
+        - {AttributeName: dedupeKey, KeyType: HASH}
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+  NotificationWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/src/
+      Handler: notification_lambda.lambda_handler
+      Timeout: 30
+      MemorySize: 128
+      Description: SQS-triggered notification worker publishing sanitized alerts to SNS
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref NotificationTopic
+          NOTIFICATION_DEDUPE_TABLE: !Ref NotificationDedupe
+          ALLOW_DEMO_FORCED_FAILURE: !Ref AllowDemoForcedFailure
+          FORCE_NOTIFICATION_FAILURE: 'false'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [sns:Publish]
+              Resource: !Ref NotificationTopic
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt NotificationDedupe.Arn
+      Events:
+        NotificationQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+  NotificationDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-notification-dlq-alarm'
+      AlarmDescription: Alerts when any notification message is redriven to the SQS DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt NotificationDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
 Outputs:
   ApiUrl:
     Value: !Sub 'https://${DeliveryApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
@@ -179,3 +272,13 @@ Outputs:
     Value: !Ref RiskEngineFunction
   RiskEngineFunctionArn:
     Value: !GetAtt RiskEngineFunction.Arn
+  NotificationQueueUrl:
+    Value: !Ref NotificationQueue
+  NotificationDLQUrl:
+    Value: !Ref NotificationDLQ
+  NotificationTopicArn:
+    Value: !Ref NotificationTopic
+  NotificationDLQAlarmName:
+    Value: !Ref NotificationDLQAlarm
+  NotificationWorkerFunctionName:
+    Value: !Ref NotificationWorkerFunction

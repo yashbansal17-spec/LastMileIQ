@@ -10,7 +10,7 @@ import httpx
 
 from repositories.interfaces import ForecastRepositoryInterface, OrderRepositoryInterface
 from risk_engine import location_cell, parse_location_cell, slot_hour_key
-from services.interfaces import RiskServiceInterface
+from services.interfaces import NotificationServiceInterface, RiskServiceInterface
 from validation import InputError, iso_date
 
 LOG = logging.getLogger(__name__)
@@ -24,6 +24,7 @@ class WeatherService:
         forecasts: ForecastRepositoryInterface,
         orders: OrderRepositoryInterface,
         risk: RiskServiceInterface,
+        notifications: NotificationServiceInterface | None = None,
         open_meteo_url: str = "https://api.open-meteo.com/v1/forecast",
         timeout_seconds: float = 8.0,
         forecast_ttl_seconds: int = 3600,
@@ -32,6 +33,7 @@ class WeatherService:
         self.forecasts = forecasts
         self.orders = orders
         self.risk = risk
+        self.notifications = notifications
         self.open_meteo_url = open_meteo_url
         self.timeout_seconds = timeout_seconds
         self.forecast_ttl_seconds = forecast_ttl_seconds
@@ -88,6 +90,23 @@ class WeatherService:
             updated = self.orders.update_risk(order["orderId"], scored, execution_mode)
             if updated is not None:
                 updated_orders.append(updated)
+                if updated.get("risk") == "high" and self.notifications is not None:
+                    dedupe = (
+                        f"high_risk:{updated['orderId']}:{updated['date']}:{updated['slotStart']}:"
+                        f"{updated.get('riskScore')}:{updated.get('forecastSource') or 'none'}"
+                    )
+                    self.notifications.notify(
+                        "high_risk_detected",
+                        {
+                            "orderId": updated["orderId"],
+                            "date": updated["date"],
+                            "slotStart": updated["slotStart"],
+                            "risk": updated["risk"],
+                            "riskScore": updated.get("riskScore"),
+                            "status": updated.get("status"),
+                        },
+                        dedupe_key=dedupe,
+                    )
         return updated_orders, execution
 
     def refresh_for_pending_orders(self, day: str | None = None) -> dict[str, Any]:

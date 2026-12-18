@@ -54,10 +54,26 @@ class Settings:
     reschedule_token_ttl_seconds: int = 86400
     slot_schedule: tuple[str, ...] = ("09:00", "12:00", "15:00", "18:00")
 
-    notification_backend: str = "local_fallback"
-    route_backend: str = "local_haversine"
+    notification_provider: str = "local"
+    notification_queue_url: str = ""
+    notification_dlq_url: str = ""
+    notification_dlq_alarm_name: str = ""
+    notification_aws_timeout_seconds: float = 5.0
+    notification_max_attempts: int = 3
+    notification_retry_delay_seconds: int = 10
+    enable_notification_worker: bool = True
+    notification_worker_interval_seconds: int = 10
+    allow_demo_forced_failure: bool = False
+    force_notification_failure: bool = False
 
-    enable_aws_sqs_sns: bool = False
+    route_provider: str = "local"
+    route_calculator_name: str = ""
+    route_aws_timeout_seconds: float = 5.0
+    route_aws_allow_fallback: bool = True
+    default_depot_lat: float = 27.1767
+    default_depot_lng: float = 78.0081
+    default_slot_duration_minutes: int = 120
+
     enable_aws_cloudwatch: bool = False
     aws_region: str = "ap-south-1"
 
@@ -68,6 +84,14 @@ class Settings:
     @property
     def enable_aws_lambda_risk(self) -> bool:
         return self.risk_provider in {"aws", "aws_lambda"}
+
+    @property
+    def enable_aws_sqs_sns(self) -> bool:
+        return self.notification_provider in {"aws", "aws_sqs"}
+
+    @property
+    def enable_aws_location(self) -> bool:
+        return self.route_provider in {"aws", "aws_location"}
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -90,6 +114,19 @@ class Settings:
         risk_provider = os.getenv("RISK_PROVIDER", "").strip().lower()
         if not risk_provider:
             risk_provider = "aws" if _as_bool(os.getenv("ENABLE_AWS_LAMBDA_RISK"), False) else "local"
+
+        notification_provider = os.getenv("NOTIFICATION_PROVIDER", "").strip().lower()
+        if not notification_provider:
+            if _as_bool(os.getenv("ENABLE_AWS_SQS_SNS"), False):
+                notification_provider = "aws"
+            else:
+                legacy = os.getenv("NOTIFICATION_BACKEND", "local").strip().lower()
+                notification_provider = "aws" if legacy in {"aws", "aws_sqs"} else "local"
+
+        route_provider = os.getenv("ROUTE_PROVIDER", "").strip().lower()
+        if not route_provider:
+            legacy_route = os.getenv("ROUTE_BACKEND", "local").strip().lower()
+            route_provider = "aws" if legacy_route in {"aws", "aws_location"} else "local"
 
         return cls(
             app_mode=app_mode,
@@ -116,9 +153,26 @@ class Settings:
             slot_schedule=tuple(
                 _as_list(os.getenv("SLOT_SCHEDULE"), ["09:00", "12:00", "15:00", "18:00"])
             ),
-            notification_backend=os.getenv("NOTIFICATION_BACKEND", "local_fallback").strip().lower() or "local_fallback",
-            route_backend=os.getenv("ROUTE_BACKEND", "local_haversine").strip().lower() or "local_haversine",
-            enable_aws_sqs_sns=_as_bool(os.getenv("ENABLE_AWS_SQS_SNS"), default=False),
+            notification_provider=notification_provider,
+            notification_queue_url=os.getenv("NOTIFICATION_QUEUE_URL", "").strip(),
+            notification_dlq_url=os.getenv("NOTIFICATION_DLQ_URL", "").strip(),
+            notification_dlq_alarm_name=os.getenv("NOTIFICATION_DLQ_ALARM_NAME", "").strip(),
+            notification_aws_timeout_seconds=float(os.getenv("NOTIFICATION_AWS_TIMEOUT_SECONDS", "5.0")),
+            notification_max_attempts=max(1, int(os.getenv("NOTIFICATION_MAX_ATTEMPTS", "3"))),
+            notification_retry_delay_seconds=max(0, int(os.getenv("NOTIFICATION_RETRY_DELAY_SECONDS", "10"))),
+            enable_notification_worker=_as_bool(os.getenv("ENABLE_NOTIFICATION_WORKER"), default=True),
+            notification_worker_interval_seconds=max(
+                1, int(os.getenv("NOTIFICATION_WORKER_INTERVAL_SECONDS", "10"))
+            ),
+            allow_demo_forced_failure=_as_bool(os.getenv("ALLOW_DEMO_FORCED_FAILURE"), default=False),
+            force_notification_failure=_as_bool(os.getenv("FORCE_NOTIFICATION_FAILURE"), default=False),
+            route_provider=route_provider,
+            route_calculator_name=os.getenv("ROUTE_CALCULATOR_NAME", "").strip(),
+            route_aws_timeout_seconds=float(os.getenv("ROUTE_AWS_TIMEOUT_SECONDS", "5.0")),
+            route_aws_allow_fallback=_as_bool(os.getenv("ROUTE_AWS_ALLOW_FALLBACK"), default=True),
+            default_depot_lat=float(os.getenv("DEFAULT_DEPOT_LAT", "27.1767")),
+            default_depot_lng=float(os.getenv("DEFAULT_DEPOT_LNG", "78.0081")),
+            default_slot_duration_minutes=max(30, int(os.getenv("DEFAULT_SLOT_DURATION_MINUTES", "120"))),
             enable_aws_cloudwatch=_as_bool(os.getenv("ENABLE_AWS_CLOUDWATCH"), default=False),
             aws_region=os.getenv("AWS_REGION", "ap-south-1").strip() or "ap-south-1",
             allowed_origins=_as_list(

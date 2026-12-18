@@ -67,7 +67,7 @@ def test_database_tables_created(tmp_path: Path) -> None:
     engine, _ = create_engine_and_session(f"sqlite:///{db_path}")
     init_db(engine)
     tables = set(inspect(engine).get_table_names())
-    assert {"users", "orders", "slots", "order_events", "forecasts"}.issubset(tables)
+    assert {"users", "orders", "slots", "order_events", "forecasts", "notifications", "notification_dlq", "idempotency_keys"}.issubset(tables)
 
 
 def test_password_hashing_and_verification() -> None:
@@ -84,11 +84,15 @@ def test_health_reports_local_adapters_without_aws(client: TestClient) -> None:
     body = res.json()
     assert body["status"] == "ok"
     assert body["mode"] == "local"
-    assert body["adapters"]["storage"] == {"backend": "sqlite", "isAws": False}
-    assert body["adapters"]["auth"] == {"backend": "local", "isAws": False}
-    assert body["adapters"]["risk"] == {"backend": "local_rule_engine", "isAws": False}
-    assert body["adapters"]["notifications"] == {"backend": "local_fallback", "isAws": False}
-    assert body["adapters"]["routes"] == {"backend": "local_haversine", "isAws": False}
+    assert body["adapters"]["storage"] == {"backend": "sqlite", "isAws": False, "isSimulated": False}
+    assert body["adapters"]["auth"] == {"backend": "local", "isAws": False, "isSimulated": False}
+    assert body["adapters"]["risk"] == {"backend": "local_rule_engine", "isAws": False, "isSimulated": False}
+    assert body["adapters"]["notifications"] == {
+        "backend": "local_simulated_queue",
+        "isAws": False,
+        "isSimulated": True,
+    }
+    assert body["adapters"]["routes"] == {"backend": "local_haversine", "isAws": False, "isSimulated": True}
     assert not any(body["awsEnabled"].values())
 
 

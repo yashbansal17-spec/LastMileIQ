@@ -1,19 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  assignOrder,
   createOrder,
-  generateRescheduleLink,
+  createRescheduleLink,
   getOrder,
   getWeather,
   importOrders,
-  listNotifications,
   listOrders,
-  planRoute,
-  probeBackend,
-  replayDlqNotifications,
-  resetLocalFallback,
-  simulateFog,
-  triggerDemoNotificationFailure,
+  refreshWeather,
+  simulateWeather,
 } from '../api';
 import { todayIST } from '../adapters/localFallbackStore';
 import NotificationReliabilityPanel from '../components/NotificationReliabilityPanel';
@@ -37,15 +33,13 @@ const RISK_FILTERS = ['all', 'high', 'medium', 'low', 'unknown'];
 export default function Dashboard({ activeTab = 'overview', dataSource = 'api' }) {
   const [day, setDay] = useState(todayIST);
   const [items, setItems] = useState([]);
-  const [counts, setCounts] = useState({ total: 0, pending: 0, delivered: 0, failed: 0, rescheduled: 0 });
-  const [backendProvider, setBackendProvider] = useState(null);
-  const [weather, setWeather] = useState(null);
-  const [loadingWeather, setLoadingWeather] = useState(false);
-
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [riskFilter, setRiskFilter] = useState('all');
-  const [searchQuery, setSearchQuery] = useState('');
-
+  const [counts, setCounts] = useState({ total: 0, delivered: 0, highRisk: 0 });
+  const [forecasts, setForecasts] = useState([]);
+  const [riskProvider, setRiskProvider] = useState(null);
+  const [selectedOrder, setSelectedOrder] = useState(null);
+  const [simCell, setSimCell] = useState('27.18,78.01');
+  const [simSlot, setSimSlot] = useState('09:00');
+  const [simVisibility, setSimVisibility] = useState(150);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -65,29 +59,24 @@ export default function Dashboard({ activeTab = 'overview', dataSource = 'api' }
   const [csvRetryHint, setCsvRetryHint] = useState('');
 
   const sequence = useRef(0);
-  const routeSequence = useRef(0);
-  const fileInputRef = useRef(null);
-  const csvIdemTracker = useRef(new IdempotencyKeyTracker());
 
-  async function refreshRoute(date = day, agentId = routeAgentId) {
-    const reqId = ++routeSequence.current;
-    setLoadingRoute(true);
-    setRouteError('');
-    try {
-      const data = await planRoute({ date, agentId });
-      if (reqId === routeSequence.current) {
-        setRouteData(data);
-      }
-    } catch (err) {
-      if (reqId === routeSequence.current) {
-        setRouteError(err.message || 'Unable to plan route.');
-      }
-    } finally {
-      if (reqId === routeSequence.current) {
-        setLoadingRoute(false);
-      }
+  const availableCells = useMemo(() => {
+    const set = new Set(items.map((o) => toCell(o.lat, o.lng)));
+    if (set.size === 0) set.add('27.18,78.01');
+    return Array.from(set).sort();
+  }, [items]);
+
+  const availableSlots = useMemo(() => {
+    const set = new Set(items.map((o) => o.slotStart));
+    ['09:00', '12:00', '15:00'].forEach((s) => set.add(s));
+    return Array.from(set).sort();
+  }, [items]);
+
+  useEffect(() => {
+    if (availableCells.length && !availableCells.includes(simCell)) {
+      setSimCell(availableCells[0]);
     }
-  }
+  }, [availableCells, simCell]);
 
   async function refresh(date = day) {
     const id = ++sequence.current;
@@ -98,45 +87,12 @@ export default function Dashboard({ activeTab = 'overview', dataSource = 'api' }
     setLoadingRoute(true);
     setRouteError('');
     try {
-      const [ordersRes, weatherRes, notifRes, routeRes] = await Promise.all([
-        listOrders(date),
-        getWeather({ date }).catch((wErr) => ({ __weatherError: wErr.message })),
-        listNotifications({ date }).catch((nErr) => ({ __notifError: nErr.message })),
-        planRoute({ date, agentId: routeAgentId }).catch((rErr) => ({
-          __routeError: rErr.message || 'Unable to plan route.',
-        })),
-      ]);
-
-      if (id !== sequence.current) return;
-
-      setItems(ordersRes.items);
-      setCounts(ordersRes.counts);
-      const orderProvider =
-        ordersRes.riskProvider ||
-        ordersRes.items.find((o) => o.riskProvider)?.riskProvider ||
-        null;
-
-      if (weatherRes && !weatherRes.__weatherError) {
-        setWeather(weatherRes);
-        setBackendProvider(weatherRes.riskProvider || orderProvider);
-      } else {
-        setWeather(null);
-        setBackendProvider(orderProvider);
-      }
-
-      if (notifRes && !notifRes.__notifError) {
-        setNotificationsData(notifRes);
-      } else {
-        setNotificationsData(null);
-      }
-
-      if (rId === routeSequence.current) {
-        if (routeRes && !routeRes.__routeError) {
-          setRouteData(routeRes);
-        } else {
-          setRouteData(null);
-          if (routeRes?.__routeError) setRouteError(routeRes.__routeError);
-        }
+      const [orderData, weatherData] = await Promise.all([listOrders(date), getWeather(date)]);
+      if (id === sequence.current) {
+        setItems(orderData.items);
+        setCounts(orderData.counts);
+        setRiskProvider(orderData.riskProvider || weatherData.riskProvider || null);
+        setForecasts(weatherData.forecasts || []);
       }
     } catch (err) {
       if (id === sequence.current) {
@@ -173,10 +129,9 @@ export default function Dashboard({ activeTab = 'overview', dataSource = 'api' }
     setError('');
     setMessage('');
     try {
-      await createOrder(payload, idempotencyKey);
-      setMessage('Order created.');
-      await refresh();
-      return true;
+      const created = await createOrder(payload);
+      setMessage(`Order ${created.orderId.slice(0, 8)} created.`);
+      await refresh(payload.date || day);
     } catch (err) {
       setError(err.message);
       return false;
@@ -196,37 +151,13 @@ export default function Dashboard({ activeTab = 'overview', dataSource = 'api' }
     setMessage('');
     setCsvImportResult(null);
     try {
-      const csvText = await file.text();
-      if (!csvText.trim()) {
-        setError('Selected CSV file is empty.');
-        return;
-      }
-
-      const { key, reused } = csvIdemTracker.current.getKeyFor({ csvText, sample });
-      setCsvRetryHint(
-        reused
-          ? `Retried identical CSV upload with same Idempotency-Key (${key.slice(0, 8)}…).`
-          : '',
+      const result = await importOrders(await file.text(), sample);
+      setMessage(
+        `Created ${result.created} order(s).` +
+        (result.errors.length
+          ? '\n' + result.errors.map((x) => `Row ${x.row}: ${x.error}`).join('\n')
+          : '')
       );
-
-      const result = await importOrders(csvText, sample, key);
-      const hasRowErrors = Array.isArray(result.errors) && result.errors.length > 0;
-      setCsvImportResult({
-        created: result.created,
-        errors: result.errors || [],
-        idempotencyKey: key,
-      });
-
-      if (hasRowErrors) {
-        setMessage(
-          `Partial CSV import: created ${result.created} order(s), ${result.errors.length} row(s) could not be written.`,
-        );
-      } else {
-        setMessage(`Created ${result.created} order(s).`);
-        csvIdemTracker.current.reset();
-        setFile(null);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-      }
       await refresh();
     } catch (err) {
       setError(err.message);
@@ -697,167 +628,99 @@ export default function Dashboard({ activeTab = 'overview', dataSource = 'api' }
       )}
 
       <section className="panel">
-        <div className="table-toolbar">
-          <div>
-            <h2>Delivery Orders</h2>
-            <p className="hint">
-              Showing {filteredItems.length} of {items.length} orders for {day}
-            </p>
-          </div>
-          <div className="toolbar-controls">
-            <input
-              type="search"
-              aria-label="Filter orders"
-              placeholder="Search customer, address, reason…"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <div className="filter-group">
-              <span className="filter-label">Status:</span>
-              <div className="filter-pills" role="group" aria-label="Filter by status">
-                {STATUS_FILTERS.map((status) => (
-                  <button
-                    key={status}
-                    type="button"
-                    className={`secondary btn-sm ${statusFilter === status ? 'filter-active' : ''}`}
-                    onClick={() => setStatusFilter(status)}
-                  >
-                    {status}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="filter-group">
-              <span className="filter-label">Risk:</span>
-              <div className="filter-pills" role="group" aria-label="Filter by risk">
-                {RISK_FILTERS.map((risk) => (
-                  <button
-                    key={risk}
-                    type="button"
-                    className={`secondary btn-sm ${riskFilter === risk ? 'filter-active' : ''}`}
-                    onClick={() => setRiskFilter(risk)}
-                  >
-                    {risk}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {loadingList && !items.length ? (
-          <p role="status">Loading delivery orders…</p>
-        ) : !filteredItems.length ? (
-          <div className="empty-state">
-            <p>
-              {items.length
-                ? 'No orders match the current search, status, or risk filter.'
-                : `No orders scheduled for ${day}. Switch to Orders & Import to create one or upload a CSV.`}
-            </p>
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Customer</th>
-                  <th>Slot (IST)</th>
-                  <th>Status</th>
-                  <th>Risk &amp; Score</th>
-                  <th>Visibility &amp; Freshness</th>
-                  <th>Risk Reasons</th>
-                  <th>Action</th>
+        <h2>Orders</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Customer</th>
+                <th>Slot</th>
+                <th>Address</th>
+                <th>Status</th>
+                <th>Risk</th>
+                <th>Visibility / Source</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((o) => (
+                <tr key={o.orderId}>
+                  <td>
+                    {o.name}
+                    {o.isSample && <small>Sample</small>}
+                  </td>
+                  <td>{o.slotStart}</td>
+                  <td>{o.address}</td>
+                  <td>
+                    <span className="pill">{o.status}</span>
+                  </td>
+                  <td>
+                    <span className={`pill risk-${o.risk || 'unknown'}`}>
+                      {o.risk}
+                      {o.riskScore != null ? ` (${o.riskScore})` : ''}
+                    </span>
+                  </td>
+                  <td>
+                    {o.visibilityM != null ? `${o.visibilityM}m` : '—'}
+                    {o.forecastSource && (
+                      <small>
+                        {o.forecastSource}
+                        {o.riskExecutionMode ? ` · ${o.riskExecutionMode}` : ''}
+                      </small>
+                    )}
+                  </td>
+                  <td>
+                    <div className="sim-buttons">
+                      <button
+                        type="button"
+                        className="secondary btn-sm"
+                        onClick={() => inspectOrder(o.orderId)}
+                      >
+                        Details
+                      </button>
+                      {o.risk === 'high' && o.status === 'pending' && (
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          disabled={busy}
+                          onClick={() => issueRescheduleLink(o.orderId)}
+                        >
+                          Issue Link
+                        </button>
+                      )}
+                    </div>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {filteredItems.map((o) => {
-                  const riskLevel = normalizeRiskLevel(o.risk);
-                  const forecast = classifyForecastState({
-                    source: o.forecastSource,
-                    fetchedAt: o.forecastFetchedAt,
-                    isStale: o.forecastStale,
-                  });
-                  const reasons = Array.isArray(o.riskReason) ? o.riskReason : [];
-
-                  return (
-                    <tr key={o.orderId}>
-                      <td>
-                        <strong>{o.name}</strong>
-                        <small>{o.address}</small>
-                        {o.rescheduledAt && <small className="rescheduled-tag">Rescheduled</small>}
-                        {o.customerConfirmed && !o.rescheduledAt && (
-                          <small className="confirmed-tag">Customer confirmed</small>
-                        )}
-                        {o.isMock && <small className="mock-tag">Mock data</small>}
-                        {!o.isMock && o.isSample && <small>Sample</small>}
-                      </td>
-                      <td>{o.slotStart}</td>
-                      <td>
-                        <span className={`pill status-${o.status}`}>{o.status}</span>
-                      </td>
-                      <td>
-                        <span className={`pill risk-${riskLevel}`}>
-                          {riskLevel}
-                          {o.riskScore !== null && o.riskScore !== undefined
-                            ? ` · ${o.riskScore}`
-                            : ' · —'}
-                        </span>
-                      </td>
-                      <td>
-                        <div className="weather-cell">
-                          <strong>{formatVisibility(o.visibilityM)}</strong>
-                          <span className={`pill forecast-${forecast.kind}`}>
-                            {forecast.label}
-                          </span>
-                          <small>{forecast.freshnessText}</small>
-                        </div>
-                      </td>
-                      <td className="reasons-cell">
-                        {reasons.length ? (
-                          <ul className="reason-list compact">
-                            {reasons.map((r, idx) => (
-                              <li key={idx}>{r}</li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <small>No reasons recorded.</small>
-                        )}
-                      </td>
-                      <td>
-                        <div className="row-actions">
-                          <button
-                            type="button"
-                            className="secondary btn-sm"
-                            onClick={() => openDetail(o.orderId)}
-                          >
-                            Details
-                          </button>
-                          {o.status !== 'delivered' && (
-                            <button
-                              type="button"
-                              className="secondary btn-sm"
-                              disabled={busy}
-                              onClick={() => handleGenerateLink(o)}
-                            >
-                              Reschedule Link
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {!items.length && <p>No orders for this date.</p>}
       </section>
 
-      <OrderDetailModal
-        order={selectedOrder}
-        dataSource={dataSource}
-        onClose={() => setSelectedOrder(null)}
-      />
+      {selectedOrder && (
+        <section className="panel detail-panel" aria-label="Order details">
+          <div className="detail-header">
+            <h2>Order details · {selectedOrder.name}</h2>
+            <button type="button" className="secondary btn-sm" onClick={() => setSelectedOrder(null)}>
+              Close
+            </button>
+          </div>
+          <p className="hint">
+            ID: <code>{selectedOrder.orderId}</code> · Version: <strong>{selectedOrder.version}</strong> ·
+            Coordinates: {selectedOrder.lat}, {selectedOrder.lng} · Contact: {selectedOrder.contact}
+          </p>
+          <p className="hint">
+            Risk: <strong>{selectedOrder.risk}</strong>
+            {selectedOrder.riskScore != null ? ` (${selectedOrder.riskScore}/100)` : ''} · Execution:{' '}
+            <code>{selectedOrder.riskExecutionMode || 'n/a'}</code> · Forecast fetched:{' '}
+            {selectedOrder.forecastFetchedAt || 'not fetched'}
+          </p>
+          <p className="hint">
+            Reasons: {(selectedOrder.riskReason || []).join(' | ') || 'None'}
+          </p>
+        </section>
+      )}
     </main>
   );
 }

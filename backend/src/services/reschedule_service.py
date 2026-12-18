@@ -87,6 +87,21 @@ class RescheduleService:
         if not updated:
             raise OrderNotFound("Order not found")
 
+        self.notifications.notify(
+            "reschedule_opportunity",
+            {
+                "orderId": order_id,
+                "date": updated["date"],
+                "slotStart": updated["slotStart"],
+                "risk": updated.get("risk"),
+                "riskScore": updated.get("riskScore"),
+                "status": updated.get("status"),
+                "rescheduleOffered": True,
+                "rescheduleExpiresAt": expires_at,
+            },
+            dedupe_key=f"reschedule_opportunity:{order_id}:{token_hash[:16]}",
+        )
+
         return {
             "orderId": order_id,
             "token": raw_token,

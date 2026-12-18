@@ -1,11 +1,18 @@
-"""Order business service delegating persistence, weather risk scoring, and notifications."""
+"""Order business service delegating persistence, risk scoring, notifications, and idempotency."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from decimal import Decimal
 from typing import Any
 
-from repositories.interfaces import ForecastRepositoryInterface, OrderRepositoryInterface
+from repositories.interfaces import (
+    ForecastRepositoryInterface,
+    IdempotencyConflict,
+    IdempotencyRepositoryInterface,
+    OrderRepositoryInterface,
+)
 from repository import SlotFull
 from risk_engine import location_cell, slot_hour_key
 from services.interfaces import NotificationServiceInterface, RiskServiceInterface
@@ -25,6 +32,12 @@ def json_safe(value: Any) -> Any:
     return value
 
 
+def compute_request_hash(payload: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 hash of a JSON request body for idempotency checks."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class OrderService:
     """Coordinates validation, atomic repository operations, risk scoring, and notifications."""
 
@@ -34,11 +47,13 @@ class OrderService:
         notifications: NotificationServiceInterface,
         forecasts: ForecastRepositoryInterface | None = None,
         risk: RiskServiceInterface | None = None,
+        idempotency: IdempotencyRepositoryInterface | None = None,
     ) -> None:
         self.orders = orders
         self.notifications = notifications
         self.forecasts = forecasts
         self.risk = risk
+        self.idempotency = idempotency
 
     def _apply_initial_risk(self, order: dict[str, Any]) -> dict[str, Any]:
         if self.forecasts is None or self.risk is None:
@@ -58,30 +73,112 @@ class OrderService:
         order["riskExecutionMode"] = execution.get("executedOn", "local")
         return order
 
-    def create_order(self, payload: dict[str, Any], actor_id: str) -> dict[str, Any]:
-        order = self._apply_initial_risk(json_safe(make_order(payload)))
-        created = self.orders.create(order, actor_id)
-        self.notifications.notify("order_created", {"orderId": created["orderId"]})
-        return json_safe(created)
+    def _notify_if_high_risk(self, order: dict[str, Any]) -> None:
+        if order.get("risk") != "high":
+            return
+        dedupe = (
+            f"high_risk:{order['orderId']}:{order['date']}:{order['slotStart']}:"
+            f"{order.get('riskScore')}:{order.get('forecastSource') or 'none'}"
+        )
+        self.notifications.notify(
+            "high_risk_detected",
+            {
+                "orderId": order["orderId"],
+                "date": order["date"],
+                "slotStart": order["slotStart"],
+                "risk": order["risk"],
+                "riskScore": order.get("riskScore"),
+                "status": order.get("status"),
+            },
+            dedupe_key=dedupe,
+        )
 
-    def import_csv(self, csv_text: Any, sample: Any, actor_id: str) -> tuple[bool, dict[str, Any]]:
+    def _check_idempotency(
+        self,
+        owner_id: str,
+        route_key: str,
+        idempotency_key: str | None,
+        payload: dict[str, Any],
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if not idempotency_key or not idempotency_key.strip() or self.idempotency is None:
+            return None, None
+        clean_key = idempotency_key.strip()
+        req_hash = compute_request_hash(payload)
+        existing = self.idempotency.lookup(owner_id, route_key, clean_key)
+        if existing is not None:
+            if existing["requestHash"] != req_hash:
+                raise IdempotencyConflict("Idempotency-Key reused with a different request payload")
+            return req_hash, existing
+        return req_hash, None
+
+    def create_order(
+        self,
+        payload: dict[str, Any],
+        actor_id: str,
+        idempotency_key: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        req_hash, cached = self._check_idempotency(actor_id, "POST /api/orders", idempotency_key, payload)
+        if cached is not None:
+            return cached["responsePayload"], True
+
+        order = self._apply_initial_risk(json_safe(make_order(payload)))
+        created = json_safe(self.orders.create(order, actor_id))
+        self._notify_if_high_risk(created)
+
+        if req_hash and idempotency_key and self.idempotency is not None:
+            self.idempotency.save_response(
+                owner_id=actor_id,
+                route_key="POST /api/orders",
+                idempotency_key=idempotency_key.strip(),
+                request_hash=req_hash,
+                status_code=201,
+                response_payload=created,
+            )
+        return created, False
+
+    def import_csv(
+        self,
+        csv_text: Any,
+        sample: Any,
+        actor_id: str,
+        idempotency_key: str | None = None,
+    ) -> tuple[bool, dict[str, Any], bool]:
+        payload_for_hash = {"csv": csv_text, "sample": sample}
+        req_hash, cached = self._check_idempotency(
+            actor_id, "POST /api/orders/import", idempotency_key, payload_for_hash
+        )
+        if cached is not None:
+            return cached["statusCode"] == 200, cached["responsePayload"], True
+
         orders, errors = parse_csv(csv_text, sample)
         if errors:
-            return False, {"error": "CSV validation failed; no orders created", "rows": errors}
+            err_body = {"error": "CSV validation failed; no orders created", "rows": errors}
+            return False, err_body, False
 
         created: list[str] = []
         for line, order in orders:
             try:
                 prepared = self._apply_initial_risk(json_safe(order))
-                saved = self.orders.create(prepared, actor_id)
+                saved = json_safe(self.orders.create(prepared, actor_id))
                 created.append(saved["orderId"])
-                self.notifications.notify("order_created", {"orderId": saved["orderId"]})
+                self._notify_if_high_risk(saved)
             except SlotFull as exc:
                 errors.append({"row": line, "error": str(exc)})
             except Exception:
                 LOG.exception("csv_row_write_failed row=%s", line)
                 errors.append({"row": line, "error": "Write result uncertain; inspect orders before retrying"})
-        return True, {"created": len(created), "orderIds": created, "errors": errors}
+
+        response_body = {"created": len(created), "orderIds": created, "errors": errors}
+        if req_hash and idempotency_key and self.idempotency is not None:
+            self.idempotency.save_response(
+                owner_id=actor_id,
+                route_key="POST /api/orders/import",
+                idempotency_key=idempotency_key.strip(),
+                request_hash=req_hash,
+                status_code=200,
+                response_payload=response_body,
+            )
+        return True, response_body, False
 
     def list_orders(self, raw_date: str | None) -> dict[str, Any]:
         day = iso_date(raw_date)

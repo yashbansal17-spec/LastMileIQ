@@ -9,6 +9,7 @@ class AdapterStateOut(BaseModel):
 
     backend: str
     isAws: bool
+    isSimulated: bool = False
 
 
 class HealthResponse(BaseModel):

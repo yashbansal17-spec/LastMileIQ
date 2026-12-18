@@ -184,3 +184,93 @@ class ForecastRepositoryInterface(ABC):
         location_cell: str | None = None,
     ) -> list[dict[str, Any]]:
         """List effective forecasts optionally filtered by date prefix or location cell."""
+
+
+class IdempotencyConflict(Exception):
+    """Raised when an Idempotency-Key is reused with a different request payload."""
+
+
+class NotificationRepositoryInterface(ABC):
+    """Persistence contract for durable notification outbox, local queue, and local DLQ."""
+
+    @abstractmethod
+    def enqueue_outbox(
+        self,
+        *,
+        event_type: str,
+        order_id: str | None,
+        dedupe_key: str,
+        payload: dict[str, Any],
+        provider: str,
+        is_simulated: bool,
+        max_attempts: int = 3,
+        force_fail: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert a durable outbox notification idempotently by dedupe_key. Returns (row, created)."""
+
+    @abstractmethod
+    def mark_published(
+        self,
+        notification_id: str,
+        *,
+        provider: str,
+        is_simulated: bool,
+        sqs_message_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Record successful outbox publish to local queue or SQS."""
+
+    @abstractmethod
+    def mark_publish_failed(self, notification_id: str, error: str) -> dict[str, Any] | None:
+        """Record publish failure in outbox so background recovery can retry later."""
+
+    @abstractmethod
+    def list_outbox_recoverable(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List outbox items needing publish or recovery (outbox_pending / publish_failed)."""
+
+    @abstractmethod
+    def claim_due_local_notifications(self, now_iso: str, limit: int = 25) -> list[dict[str, Any]]:
+        """Atomically transition due pending/retrying local notifications to processing."""
+
+    @abstractmethod
+    def mark_local_succeeded(self, notification_id: str, delivered_at: str) -> dict[str, Any] | None:
+        """Mark local notification successful."""
+
+    @abstractmethod
+    def record_local_failure(
+        self,
+        notification_id: str,
+        *,
+        error: str,
+        retry_delay_seconds: int,
+        now_dt: Any,
+    ) -> dict[str, Any] | None:
+        """Increment attempts; move to retrying or fail + copy to local DLQ after max_attempts."""
+
+    @abstractmethod
+    def replay_dlq(self, dlq_id: str, now_iso: str) -> dict[str, Any] | None:
+        """Move a local DLQ item back to pending for replay."""
+
+    @abstractmethod
+    def get_summary(self, limit: int = 50) -> dict[str, Any]:
+        """Return notification items, local DLQ items, and status counts."""
+
+
+class IdempotencyRepositoryInterface(ABC):
+    """Persistence contract for owner + route + Idempotency-Key deduplication."""
+
+    @abstractmethod
+    def lookup(self, owner_id: str, route_key: str, idempotency_key: str) -> dict[str, Any] | None:
+        """Fetch stored idempotency record if present."""
+
+    @abstractmethod
+    def save_response(
+        self,
+        *,
+        owner_id: str,
+        route_key: str,
+        idempotency_key: str,
+        request_hash: str,
+        status_code: int,
+        response_payload: dict[str, Any],
+    ) -> None:
+        """Persist idempotent response atomically."""

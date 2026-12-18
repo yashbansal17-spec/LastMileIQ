@@ -221,10 +221,34 @@ class AgentSyncService:
             if execution is not None:
                 last_execution = execution
             if outcome == "applied":
-                self.notifications.notify(
-                    f"order_{outcome_item['order']['status']}",
-                    {"orderId": ev.orderId, "reason": canonical_reason},
-                )
+                order_after = outcome_item["order"]
+                if order_after["status"] == "failed":
+                    self.notifications.notify(
+                        "reschedule_opportunity",
+                        {
+                            "orderId": ev.orderId,
+                            "date": order_after["date"],
+                            "slotStart": order_after["slotStart"],
+                            "risk": order_after.get("risk"),
+                            "riskScore": order_after.get("riskScore"),
+                            "status": order_after["status"],
+                            "reason": canonical_reason,
+                            "rescheduleOffered": True,
+                            "rescheduleExpiresAt": outcome_item.get("rescheduleExpiresAt"),
+                        },
+                        dedupe_key=f"reschedule_opportunity:{ev.orderId}:{ev.eventId}",
+                    )
+                else:
+                    self.notifications.notify(
+                        f"order_{order_after['status']}",
+                        {
+                            "orderId": ev.orderId,
+                            "date": order_after["date"],
+                            "slotStart": order_after["slotStart"],
+                            "status": order_after["status"],
+                        },
+                        dedupe_key=f"order_{order_after['status']}:{ev.orderId}:{ev.eventId}",
+                    )
             results.append(json_safe(outcome_item))
 
         return {

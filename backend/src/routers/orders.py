@@ -1,7 +1,7 @@
-"""Owner-protected orders router."""
+"""Owner-protected orders router with Idempotency-Key support."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 
 from dependencies import get_registry, require_owner
@@ -26,29 +26,34 @@ async def _json_dict(request: Request) -> dict:
 @router.post("", response_model=OrderOut, status_code=201)
 async def create_order(
     request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: AuthUser = Depends(require_owner),
     registry: ServiceRegistry = Depends(get_registry),
 ) -> JSONResponse:
-    """Create a single delivery order with atomic slot booking and audit event."""
+    """Create a single delivery order with atomic slot booking, audit event, and optional idempotency."""
     payload = await _json_dict(request)
-    created = registry.orders.create_order(payload, user.id)
-    return JSONResponse(status_code=201, content=created)
+    created, replayed = registry.orders.create_order(payload, user.id, idempotency_key=idempotency_key)
+    headers = {"X-Idempotent-Replay": "true"} if replayed else {}
+    return JSONResponse(status_code=201, content=created, headers=headers)
 
 
 @router.post("/import", response_model=OrderImportResponse)
 async def import_orders(
     request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: AuthUser = Depends(require_owner),
     registry: ServiceRegistry = Depends(get_registry),
 ) -> JSONResponse:
-    """Validate and import up to 50 orders from a CSV payload."""
+    """Validate and import up to 50 orders from a CSV payload with optional idempotency."""
     payload = await _json_dict(request)
-    ok, result = registry.orders.import_csv(
+    ok, result, replayed = registry.orders.import_csv(
         csv_text=payload.get("csv"),
         sample=payload.get("sample", False),
         actor_id=user.id,
+        idempotency_key=idempotency_key,
     )
-    return JSONResponse(status_code=200 if ok else 400, content=result)
+    headers = {"X-Idempotent-Replay": "true"} if replayed else {}
+    return JSONResponse(status_code=200 if ok else 400, content=result, headers=headers)
 
 
 @router.get("", response_model=OrderListResponse)
