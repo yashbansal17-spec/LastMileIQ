@@ -979,7 +979,7 @@ export async function submitRescheduleFallback(orderId, payload = {}) {
     );
   }
 
-  const action = payload.action;
+  const action = payload.action === 'correct_address' ? 'update_address' : payload.action;
   if (!['confirm', 'reschedule', 'update_address'].includes(action)) {
     throw new FallbackHttpError(400, 'Invalid rescheduling action');
   }
@@ -1005,8 +1005,12 @@ export async function submitRescheduleFallback(orderId, payload = {}) {
   const now = new Date().toISOString();
 
   if (action === 'reschedule') {
-    nextDate = validateIsoDate(payload.date);
-    nextSlot = requiredText(payload, 'slotStart', 5);
+    nextDate = validateIsoDate(payload.newDate || payload.date);
+    nextSlot = requiredText(
+      { slotStart: payload.newSlotStart || payload.slotStart },
+      'slotStart',
+      5,
+    );
     if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(nextSlot)) {
       throw new FallbackHttpError(400, 'slotStart must be HH:MM (24-hour IST)');
     }
@@ -1084,10 +1088,21 @@ export async function submitRescheduleFallback(orderId, payload = {}) {
 const VALID_FAILURE_REASONS = new Set([
   'customer_unavailable',
   'incomplete_address',
+  'incorrect_address',
   'weather_unsafe',
+  'heavy_fog',
   'customer_refused',
   'access_restricted',
 ]);
+
+const ACTION_TO_STATUS = {
+  dispatch: 'dispatched',
+  dispatched: 'dispatched',
+  deliver: 'delivered',
+  delivered: 'delivered',
+  fail: 'failed',
+  failed: 'failed',
+};
 
 export function listAgentOrdersFallback(day, agentId) {
   const validDay = validateIsoDate(day);
@@ -1123,7 +1138,8 @@ export function syncAgentEventsFallback(events = [], agentId) {
   for (const evt of events) {
     const eventId = evt?.eventId;
     const orderId = evt?.orderId;
-    const type = evt?.type;
+    const rawAction = evt?.action || evt?.type;
+    const type = ACTION_TO_STATUS[String(rawAction || '').toLowerCase()] || rawAction;
     const reason = evt?.reason || null;
     const expectedVersion = Number(evt?.expectedVersion);
 
@@ -1227,7 +1243,7 @@ export function syncAgentEventsFallback(events = [], agentId) {
       lastFailureReason: type === 'failed' ? reason : currentOrder.lastFailureReason || null,
       failedAttempts: nextFailedAttempts,
       incompleteAddress:
-        type === 'failed' && reason === 'incomplete_address'
+        type === 'failed' && (reason === 'incomplete_address' || reason === 'incorrect_address')
           ? true
           : Boolean(currentOrder.incompleteAddress),
       version: Number(currentOrder.version) + 1,
@@ -1408,11 +1424,11 @@ function twoOptOptimize(startPoint, groupStops) {
   return best;
 }
 
-export function planRouteFallback({ date, agentId = 'agent-demo' } = {}) {
+export function planRouteFallback({ date, agentId = 'agent-demo', orders: suppliedOrders } = {}) {
   const validDay = validateIsoDate(date || todayIST());
   const state = loadState();
 
-  const eligible = Object.values(state.orders)
+  const eligible = (suppliedOrders || Object.values(state.orders))
     .filter((o) => {
       if (o.date !== validDay) return false;
       if (o.status === 'delivered' || o.status === 'cancelled') return false;
@@ -1515,4 +1531,26 @@ export function planRouteFallback({ date, agentId = 'agent-demo' } = {}) {
     isRoadRoute: false,
     warnings,
   };
+}
+
+export function listAgentsFallback() {
+  return {
+    agents: [{ id: 'agent-demo', username: 'agent-demo', displayName: 'Demo Agent' }],
+  };
+}
+
+export function assignOrderFallback(orderId, { agentId, agentUsername } = {}) {
+  const state = loadState();
+  const order = state.orders[orderId];
+  if (!order) throw new FallbackHttpError(404, 'Order not found');
+  const nextAgent = agentId || agentUsername || 'agent-demo';
+  const updated = {
+    ...order,
+    agentId: nextAgent,
+    version: Number(order.version || 1) + 1,
+    updatedAt: new Date().toISOString(),
+  };
+  state.orders[orderId] = updated;
+  saveState(state);
+  return updated;
 }

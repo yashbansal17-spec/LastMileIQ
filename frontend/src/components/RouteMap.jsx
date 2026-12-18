@@ -110,7 +110,7 @@ export default function RouteMap({ depot, stops = [], routeGeometry = null, isRo
       const popupHtml = [
         `<strong>#${seq} ${escapeHtml(stop.name)}</strong>`,
         `${escapeHtml(stop.address)}`,
-        `Slot: ${escapeHtml(stop.slotStart)} IST · Risk: <b>${escapeHtml(risk)}</b>`,
+        `Slot: ${escapeHtml(stop.slotStart)} IST${stop.estimatedArrivalTime ? ` · ETA: <b>${escapeHtml(stop.estimatedArrivalTime)} IST</b>` : ''} · Risk: <b>${escapeHtml(risk)}</b>`,
         `Visibility: ${escapeHtml(formatVisibility(stop.visibilityM))}`,
         stop.warning ? `<span style="color:#9e221e">${escapeHtml(stop.warning)}</span>` : '',
       ]
@@ -150,6 +150,13 @@ export default function RouteMap({ depot, stops = [], routeGeometry = null, isRo
     if (boundsPoints.length > 0) {
       try {
         map.fitBounds(boundsPoints, { padding: [32, 32], maxZoom: 14 });
+        setTimeout(() => {
+          try {
+            map.invalidateSize();
+          } catch {
+            // Ignore in non-browser test envs
+          }
+        }, 120);
       } catch {
         // Ignore fitBounds failures when container has zero size
       }

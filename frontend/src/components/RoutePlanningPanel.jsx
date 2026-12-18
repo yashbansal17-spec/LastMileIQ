@@ -97,12 +97,18 @@ export default function RoutePlanningPanel({
               disabled={busy || loadingRoute}
               onChange={(e) => onAgentChange(e.target.value)}
             >
-              {availableAgents.map((id) => (
-                <option key={id} value={id}>
-                  {id}
-                </option>
-              ))}
-              <option value="ALL">All agents</option>
+              {availableAgents.map((agent) => {
+                const value = typeof agent === 'string' ? agent : agent.id;
+                const label =
+                  typeof agent === 'string'
+                    ? agent
+                    : `${agent.displayName || agent.username} (${agent.username})`;
+                return (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                );
+              })}
             </select>
           </label>
 
@@ -274,6 +280,15 @@ export default function RoutePlanningPanel({
 
                     <div className="stop-meta-row">
                       <span>Slot: {stop.slotStart} IST</span>
+                      {stop.estimatedArrivalTime && (
+                        <span>
+                          <strong>ETA: {stop.estimatedArrivalTime} IST</strong>
+                        </span>
+                      )}
+                      {stop.estimatedTravelMinutes !== undefined &&
+                        stop.estimatedTravelMinutes !== null && (
+                          <span>Travel: ~{stop.estimatedTravelMinutes} min</span>
+                        )}
                       <span>Visibility: {formatVisibility(stop.visibilityM)}</span>
                       {stop.legDistanceKm !== undefined && stop.legDistanceKm !== null && (
                         <span>

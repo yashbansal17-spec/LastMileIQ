@@ -8,6 +8,19 @@ export function normalizeRiskProvider(rawProvider, dataSource = 'api') {
     return { id: 'local_fallback', label: 'Local fallback', tone: 'fallback' };
   }
 
+  if (rawProvider && typeof rawProvider === 'object') {
+    const isAws = Boolean(rawProvider.isAws) && !rawProvider.fallbackUsed;
+    const executedOn = String(rawProvider.executedOn || '').toLowerCase();
+    const backend = String(rawProvider.backend || rawProvider.provider || '').toLowerCase();
+    if (isAws || executedOn === 'aws_lambda' || backend === 'aws_lambda') {
+      return { id: 'aws_lambda', label: 'AWS Lambda', tone: 'aws' };
+    }
+    if (rawProvider.fallbackUsed || executedOn === 'local_fallback') {
+      return { id: 'local_fallback', label: 'Local fallback', tone: 'fallback' };
+    }
+    return { id: 'local_risk_engine', label: 'Local risk engine', tone: 'local' };
+  }
+
   const raw = String(rawProvider || '').trim();
   const key = raw.toLowerCase().replace(/[\s-]+/g, '_');
 
@@ -17,7 +30,7 @@ export function normalizeRiskProvider(rawProvider, dataSource = 'api') {
   if (key === 'local_fallback' || key === 'fallback' || key === 'browser_fallback') {
     return { id: 'local_fallback', label: 'Local fallback', tone: 'fallback' };
   }
-  if (key === 'local_risk_engine' || key === 'local_engine' || key === 'local') {
+  if (key === 'local_risk_engine' || key === 'local_engine' || key === 'local' || key === 'local_rule_engine') {
     return { id: 'local_risk_engine', label: 'Local risk engine', tone: 'local' };
   }
 
@@ -144,8 +157,10 @@ export function normalizeNotificationProvider(rawProvider, dataSource = 'api') {
     .replace(/[\s&-]+/g, '_');
 
   if (
+    key === 'aws' ||
     key === 'amazon_sqs_and_sns' ||
     key === 'aws_sqs_sns' ||
+    key === 'aws_sqs' ||
     key === 'sqs_sns' ||
     key === 'sqs' ||
     key === 'sns'
@@ -201,6 +216,8 @@ export function normalizeDistanceProvider(rawProvider, rawSource, dataSource = '
   if (
     combined.includes('amazon_location') ||
     combined.includes('location_service') ||
+    combined.includes('road_network_matrix') ||
+    combined === 'aws_location' ||
     combined.includes('als') ||
     combined === 'road' ||
     combined === 'travel_distance'

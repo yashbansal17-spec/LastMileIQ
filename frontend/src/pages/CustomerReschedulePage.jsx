@@ -146,7 +146,7 @@ export default function CustomerReschedulePage() {
       setErrorBanner(err);
       return;
     }
-    handleAction({ action: 'update_address' });
+    handleAction({ action: 'correct_address' });
   }
 
   function useCurrentLocation() {

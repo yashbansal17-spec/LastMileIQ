@@ -205,7 +205,9 @@ describe('Route Planning Page & Weather Connection', () => {
       'Road network travel distance',
     );
     expect(screen.getByTestId('route-distance')).toHaveTextContent('14.80 km');
-    expect(routeRequests.some((r) => r.agentId === 'agent-asha')).toBe(true);
+    expect(
+      routeRequests.some((r) => r.agentId === 'agent-asha' || r.agentUsername === 'agent-asha'),
+    ).toBe(true);
 
     // Empty route state
     routeMode = 'empty';

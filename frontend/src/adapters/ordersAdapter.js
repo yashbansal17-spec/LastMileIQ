@@ -9,6 +9,7 @@ import {
 } from './authAdapter';
 import {
   FallbackHttpError,
+  assignOrderFallback,
   createOrderFallback,
   generateRescheduleLinkFallback,
   getOrderFallback,
@@ -16,6 +17,7 @@ import {
   getWeatherFallback,
   importOrdersFallback,
   listAgentOrdersFallback,
+  listAgentsFallback,
   listNotificationsFallback,
   listOrdersFallback,
   planRouteFallback,
@@ -108,70 +110,155 @@ export function normalizeWeatherResponse(data) {
       ? data.items
       : [];
   const primary = forecasts[0] || {};
+  const anySimulated = forecasts.some((f) => f?.isSimulated || f?.source === 'simulated');
+  const resolvedSource =
+    data?.source || (anySimulated ? 'simulated' : primary.source) || 'missing';
+  const riskProvider = data?.riskProvider || data?.provider || data?.engine || null;
+  const lambdaFunctionName =
+    data?.lambdaFunctionName ||
+    data?.functionName ||
+    (riskProvider && typeof riskProvider === 'object' ? riskProvider.functionName : null) ||
+    null;
+
   return {
     date: data?.date || null,
-    riskProvider: data?.riskProvider || data?.provider || data?.engine || null,
-    lambdaFunctionName: data?.lambdaFunctionName || data?.functionName || null,
-    source: data?.source || primary.source || 'missing',
+    riskProvider,
+    lambdaFunctionName,
+    source: resolvedSource,
     visibilityM: data?.visibilityM ?? primary.visibilityM ?? null,
     fetchedAt: data?.fetchedAt ?? primary.fetchedAt ?? null,
     isStale: Boolean(data?.isStale ?? primary.isStale),
     forecasts,
-    activeOverrides: Array.isArray(data?.activeOverrides) ? data.activeOverrides : [],
+    activeOverrides: Array.isArray(data?.activeOverrides)
+      ? data.activeOverrides
+      : forecasts.filter((f) => f?.isSimulated || f?.source === 'simulated'),
+  };
+}
+
+export function normalizeReschedulePortal(data) {
+  const rawSlots = Array.isArray(data?.recommendedSlots)
+    ? data.recommendedSlots
+    : Array.isArray(data?.recommendations)
+      ? data.recommendations
+      : [];
+
+  const recommendedSlots = rawSlots.map((slot) => ({
+    ...slot,
+    reasons: Array.isArray(slot.reasons)
+      ? slot.reasons
+      : slot.reason
+        ? [slot.reason]
+        : [],
+  }));
+
+  return {
+    ...data,
+    tokenExpiry: data?.tokenExpiry || data?.tokenExpiresAt || null,
+    recommendedSlots,
   };
 }
 
 export function normalizeNotificationsResponse(data) {
-  const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
-  const rawDlq = data?.dlqMetrics || data?.dlq || null;
+  const rawItems = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+  const items = rawItems.map((item) => ({
+    ...item,
+    notificationId: item.notificationId || item.id,
+    status: item.status || item.deliveryStatus || 'pending',
+    risk: item.risk ?? item.payload?.risk ?? null,
+    nextRetryAt: item.nextRetryAt || item.nextAttemptAt || null,
+    messageId: item.messageId || item.sqsMessageId || null,
+    isDemoFailure: Boolean(item.isDemoFailure ?? item.forceFail),
+  }));
+
+  const dlqItems = Array.isArray(data?.dlqItems) ? data.dlqItems : [];
+  const rawDlq = data?.dlqMetrics || data?.dlq || data?.awsMetrics || null;
   const dlqMetrics =
     rawDlq && typeof rawDlq === 'object'
       ? {
-          dlqName: rawDlq.dlqName || rawDlq.queueName || null,
+          dlqName: rawDlq.dlqName || rawDlq.queueName || (data?.isAws ? 'Amazon SQS DLQ' : null),
           approximateNumberOfMessages:
-            rawDlq.approximateNumberOfMessages ?? rawDlq.dlqCount ?? rawDlq.messageCount ?? null,
+            rawDlq.approximateNumberOfMessages ??
+            rawDlq.dlqVisible ??
+            rawDlq.dlqCount ??
+            rawDlq.messageCount ??
+            null,
           approximateNumberOfMessagesNotVisible:
-            rawDlq.approximateNumberOfMessagesNotVisible ?? rawDlq.inFlightCount ?? null,
-          mainQueueDepth: rawDlq.mainQueueDepth ?? rawDlq.queueDepth ?? null,
-          alarmState: rawDlq.alarmState || null,
+            rawDlq.approximateNumberOfMessagesNotVisible ??
+            rawDlq.queueInFlight ??
+            rawDlq.inFlightCount ??
+            null,
+          mainQueueDepth:
+            rawDlq.mainQueueDepth ?? rawDlq.queueVisible ?? rawDlq.queueDepth ?? null,
+          alarmState: rawDlq.alarmState || rawDlq.dlqAlarmState || null,
           alarmName: rawDlq.alarmName || null,
+          alarmReason: rawDlq.dlqAlarmReason || null,
           source: rawDlq.source || null,
         }
       : null;
 
   return {
     provider: data?.provider || data?.notificationProvider || null,
+    isAws: Boolean(data?.isAws),
+    allowDemoForcedFailure: data?.allowDemoForcedFailure,
+    awsMetricsNote: data?.awsMetricsNote || null,
     queueName: data?.queueName || null,
     snsTopicName: data?.snsTopicName || null,
+    dlqItems,
     dlqMetrics,
     items,
   };
 }
 
 export function normalizeRouteResponse(data) {
-  const stops = Array.isArray(data?.stops)
+  const rawStops = Array.isArray(data?.stops)
     ? data.stops
     : Array.isArray(data?.orderedStops)
       ? data.orderedStops
       : [];
 
+  const stops = rawStops.map((s, idx) => ({
+    ...s,
+    sequence: s.sequence ?? idx + 1,
+    fogDelayMinutes: s.fogDelayMinutes ?? s.estimatedFogDelayMinutes ?? 0,
+    warning: s.warning ?? s.lateRiskWarning ?? null,
+  }));
+
+  const isRoadRoute =
+    typeof data?.isRoadRoute === 'boolean'
+      ? data.isRoadRoute
+      : data?.distanceType === 'road_network_matrix' || Boolean(data?.isAws);
+
+  const distanceProvider =
+    data?.distanceProvider ||
+    data?.provider ||
+    (isRoadRoute ? 'Amazon Location Service travel distance' : 'Haversine straight-line distance');
+
   return {
     date: data?.date || null,
     agentId: data?.agentId || null,
+    agentUsername: data?.agentUsername || null,
     depot: data?.depot || null,
     stops,
     distanceKm: Number(data?.distanceKm ?? data?.totalDistanceKm ?? 0),
     estimatedMinutes:
-      data?.estimatedMinutes !== undefined && data?.estimatedMinutes !== null
-        ? Number(data.estimatedMinutes)
-        : null,
+      data?.estimatedMinutes ?? data?.estimatedTotalMinutes ?? null,
     source: data?.source || null,
-    distanceProvider: data?.distanceProvider || data?.provider || null,
-    isRoadRoute: typeof data?.isRoadRoute === 'boolean' ? data.isRoadRoute : null,
+    distanceProvider,
+    isRoadRoute,
+    etaDisclaimer: data?.etaDisclaimer || null,
     routeGeometry: Array.isArray(data?.routeGeometry) ? data.routeGeometry : null,
     warnings: Array.isArray(data?.warnings) ? data.warnings : [],
   };
 }
+
+const SYNC_TYPE_TO_ACTION = {
+  dispatched: 'dispatch',
+  dispatch: 'dispatch',
+  delivered: 'deliver',
+  deliver: 'deliver',
+  failed: 'fail',
+  fail: 'fail',
+};
 
 export function createOrdersAdapter(getSessionFn) {
   async function requestApi(path, options = {}, { publicRequest = false } = {}) {
@@ -293,11 +380,19 @@ export function createOrdersAdapter(getSessionFn) {
       );
       return normalizeWeatherResponse(raw);
     },
-    simulateFog: ({ date, locationCell, hour, visibilityM, clear = false } = {}) => {
+    refreshWeather: (date) => {
+      const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+      return withFallback(
+        () => requestApi(`/weather/refresh${qs}`, { method: 'POST', body: '{}' }),
+        () => getWeatherFallback({ date }),
+      );
+    },
+    simulateFog: ({ date, locationCell, hour, slotStart, visibilityM, clear = false } = {}) => {
       const body = {
         ...(date ? { date } : {}),
         ...(locationCell && locationCell !== 'ALL' ? { locationCell } : {}),
         ...(hour && hour !== 'ALL' ? { hour } : {}),
+        ...(slotStart && slotStart !== 'ALL' ? { slotStart } : {}),
         ...(clear ? { clear: true } : { visibilityM: Number(visibilityM), clear: false }),
       };
       return withFallback(
@@ -310,8 +405,8 @@ export function createOrdersAdapter(getSessionFn) {
         () => requestApi(`/orders/${encodeURIComponent(orderId)}/reschedule-link`, { method: 'POST', body: '{}' }),
         () => generateRescheduleLinkFallback(orderId),
       ),
-    getReschedulePortal: (orderId, token) =>
-      withFallback(
+    getReschedulePortal: async (orderId, token) => {
+      const raw = await withFallback(
         () =>
           requestApi(
             `/reschedule/${encodeURIComponent(orderId)}?token=${encodeURIComponent(token)}`,
@@ -320,17 +415,51 @@ export function createOrdersAdapter(getSessionFn) {
           ),
         () => getReschedulePortalFallback(orderId, token),
         { publicRequest: true },
-      ),
-    submitReschedule: (orderId, payload) =>
-      withFallback(
+      );
+      return normalizeReschedulePortal(raw);
+    },
+    submitReschedule: async (orderId, payload) => {
+      const normalizedBody = {
+        ...payload,
+        ...(payload.date && !payload.newDate ? { newDate: payload.date } : {}),
+        ...(payload.slotStart && !payload.newSlotStart ? { newSlotStart: payload.slotStart } : {}),
+      };
+      const raw = await withFallback(
         () =>
           requestApi(
             `/reschedule/${encodeURIComponent(orderId)}`,
-            { method: 'POST', body: JSON.stringify(payload) },
+            { method: 'POST', body: JSON.stringify(normalizedBody) },
             { publicRequest: true },
           ),
         () => submitRescheduleFallback(orderId, payload),
         { publicRequest: true },
+      );
+      if (raw?.order && typeof raw.order === 'object') {
+        return {
+          ok: true,
+          action: raw.action,
+          ...raw.order,
+          riskExecution: raw.riskExecution,
+        };
+      }
+      return raw;
+    },
+    listAgents: () =>
+      withFallback(
+        () => requestApi('/agents'),
+        () => listAgentsFallback(),
+      ),
+    assignOrder: (orderId, { agentId, agentUsername } = {}) =>
+      withFallback(
+        () =>
+          requestApi(`/orders/${encodeURIComponent(orderId)}/assign`, {
+            method: 'POST',
+            body: JSON.stringify({
+              ...(agentId ? { agentId } : {}),
+              ...(agentUsername ? { agentUsername } : {}),
+            }),
+          }),
+        () => assignOrderFallback(orderId, { agentId, agentUsername }),
       ),
     listAgentOrders: async (day) => {
       const raw = await withFallback(
@@ -340,19 +469,40 @@ export function createOrdersAdapter(getSessionFn) {
       );
       return normalizeOrdersResponse(raw);
     },
-    syncAgentEvents: (events) => {
+    syncAgentEvents: async (events) => {
+      const wireEvents = (events || []).map((e) => ({
+        ...e,
+        action: e.action || SYNC_TYPE_TO_ACTION[String(e.type || '').toLowerCase()] || e.type,
+      }));
+      const callSync = async () => {
+        const res = await requestApi('/sync', {
+          method: 'POST',
+          body: JSON.stringify({ events: wireEvents }),
+        });
+        return {
+          ...res,
+          results: (res?.results || []).map((r) => ({
+            ...r,
+            status: r.status || r.outcome,
+            serverVersion: r.serverVersion ?? r.currentVersion ?? null,
+          })),
+        };
+      };
+
       // Never silently fall back to mock store if orders came from the live backend:
       // surface network errors so queued IndexedDB events remain safe to retry with the same eventId.
       if (currentSource === 'api') {
-        return requestApi('/sync', { method: 'POST', body: JSON.stringify({ events }) }).catch((err) => {
+        try {
+          return await callSync();
+        } catch (err) {
           if (err instanceof TypeError && err.message === 'BACKEND_UNREACHABLE') {
             throw new ApiError('Server unreachable during sync; queued events preserved for retry.', 503);
           }
           throw err;
-        });
+        }
       }
       return withFallback(
-        () => requestApi('/sync', { method: 'POST', body: JSON.stringify({ events }) }),
+        callSync,
         (user) => syncAgentEventsFallback(events, user.username),
         { ownerOnly: false },
       );
@@ -367,30 +517,96 @@ export function createOrdersAdapter(getSessionFn) {
     },
     triggerDemoNotificationFailure: ({ date, orderId } = {}) =>
       withFallback(
-        () =>
-          requestApi('/notifications/test-failure', {
-            method: 'POST',
-            body: JSON.stringify({ ...(date ? { date } : {}), ...(orderId ? { orderId } : {}) }),
-          }),
+        async () => {
+          try {
+            const res = await requestApi('/notifications/test', {
+              method: 'POST',
+              body: JSON.stringify({
+                eventType: 'high_risk_detected',
+                ...(orderId ? { orderId } : {}),
+                forceFail: true,
+              }),
+            });
+            await requestApi('/notifications/process', { method: 'POST', body: '{}' }).catch(() => {});
+            return res;
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) {
+              return requestApi('/notifications/test-failure', {
+                method: 'POST',
+                body: JSON.stringify({ ...(date ? { date } : {}), ...(orderId ? { orderId } : {}) }),
+              });
+            }
+            throw err;
+          }
+        },
         () => triggerDemoFailureFallback({ date, orderId }),
       ),
-    replayDlqNotifications: ({ date } = {}) =>
+    replayDlqNotifications: ({ date, dlqIds = [] } = {}) =>
       withFallback(
-        () =>
-          requestApi('/notifications/replay-dlq', {
-            method: 'POST',
-            body: JSON.stringify({ ...(date ? { date } : {}) }),
-          }),
+        async () => {
+          if (Array.isArray(dlqIds) && dlqIds.length > 0) {
+            let replayed = 0;
+            for (const dlqId of dlqIds) {
+              await requestApi(`/notifications/dlq/${encodeURIComponent(dlqId)}/replay`, {
+                method: 'POST',
+                body: '{}',
+              });
+              replayed += 1;
+            }
+            await requestApi('/notifications/process', { method: 'POST', body: '{}' }).catch(() => {});
+            return { ok: true, replayed };
+          }
+          try {
+            return await requestApi('/notifications/replay-dlq', {
+              method: 'POST',
+              body: JSON.stringify({ ...(date ? { date } : {}) }),
+            });
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) {
+              return requestApi('/notifications/process', { method: 'POST', body: '{}' });
+            }
+            throw err;
+          }
+        },
         () => replayDlqFallback({ date }),
       ),
     planRoute: async ({ date, agentId } = {}) => {
+      const isUuid =
+        typeof agentId === 'string' &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(agentId);
+      const bodyPayload = {
+        date,
+        ...(agentId && agentId !== 'ALL'
+          ? isUuid
+            ? { agentId }
+            : { agentUsername: agentId }
+          : { agentUsername: 'agent-demo' }),
+      };
       const raw = await withFallback(
         () =>
           requestApi('/routes/plan', {
             method: 'POST',
-            body: JSON.stringify({ date, ...(agentId ? { agentId } : {}) }),
+            body: JSON.stringify(bodyPayload),
           }),
-        () => planRouteFallback({ date, agentId }),
+        async () => {
+          const route = planRouteFallback({ date, agentId });
+          if (route.stops.length || !agentId || agentId === 'ALL') return route;
+
+          // Hybrid deployments can expose real orders but an older/missing
+          // route endpoint. Build the same local estimate from those orders.
+          const orders = await requestApi(`/orders?date=${encodeURIComponent(date)}`);
+          const items = Array.isArray(orders?.items) ? orders.items : [];
+          const deliveries = items
+            .filter((order) =>
+              order.agentId === agentId &&
+              !['delivered', 'cancelled'].includes(String(order.status || '').toLowerCase()),
+            )
+            .map((order) => ({ ...order, agentId }));
+          if (!deliveries.length) return route;
+
+          // Reuse the established distance/slot algorithm with the live rows.
+          return planRouteFallback({ date, agentId, orders: deliveries });
+        },
       );
       return normalizeRouteResponse(raw);
     },
