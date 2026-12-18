@@ -1,120 +1,234 @@
 import { useEffect, useState } from 'react';
-import { getHealth } from './api';
-import { login, session, signOut } from './auth';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { authApi, getDataSource, subscribeDataSource } from './api';
+import AgentWorkspace from './pages/AgentWorkspace';
+import CustomerReschedulePage from './pages/CustomerReschedulePage';
 import Dashboard from './pages/Dashboard';
-import Reschedule from './pages/Reschedule';
 
-export default function App() {
-  const pathMatch = typeof window !== 'undefined' ? window.location.pathname.match(/^\/reschedule\/([^/]+)$/) : null;
-  if (pathMatch) {
-    const params = new URLSearchParams(window.location.search);
-    return <Reschedule orderId={decodeURIComponent(pathMatch[1])} token={params.get('token') || ''} />;
-  }
+const OWNER_TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'routes', label: 'Route Planning' },
+  { id: 'orders', label: 'Orders & Import' },
+  { id: 'reliability', label: 'Notifications & Reliability' },
+];
+
+const AGENT_TABS = [
+  { id: 'deliveries', label: 'Assigned Deliveries' },
+  { id: 'offline', label: 'Offline Sync' },
+];
+
+function AuthenticatedApp() {
   const [user, setUser] = useState(null);
-  const [health, setHealth] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [dataSource, setDataSource] = useState(getDataSource);
+  const [activeTab, setActiveTab] = useState('overview');
 
   useEffect(() => {
-    Promise.allSettled([session(), getHealth()])
-      .then(([sessionRes, healthRes]) => {
-        setUser(sessionRes.status === 'fulfilled' ? sessionRes.value : null);
-        if (healthRes.status === 'fulfilled') setHealth(healthRes.value);
+    const unsubscribe = subscribeDataSource(setDataSource);
+    authApi
+      .me()
+      .then((u) => {
+        setUser(u);
+        if (u?.role === 'agent') setActiveTab('deliveries');
       })
+      .catch(() => setUser(null))
       .finally(() => setLoading(false));
+    return unsubscribe;
   }, []);
 
-  async function submit(e) {
+  async function handleLogin(e) {
     e.preventDefault();
-    setLoading(true);
+    setSubmitting(true);
     setError('');
     const form = new FormData(e.currentTarget);
+    const username = String(form.get('username') || '').trim();
+    const password = String(form.get('password') || '');
+    const roleHint = form.get('role') ? String(form.get('role')) : undefined;
     try {
-      setUser(await login(form.get('username').trim(), form.get('password')));
+      const signedIn = await authApi.login(username, password, roleHint);
+      setUser(signedIn);
+      setActiveTab(signedIn.role === 'agent' ? 'deliveries' : 'overview');
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Sign-in failed');
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   }
 
-  async function logout() {
+  async function quickDemoLogin(username, role) {
+    setSubmitting(true);
+    setError('');
     try {
-      await signOut();
+      const signedIn = await authApi.login(username, 'demo-pass', role);
+      setUser(signedIn);
+      setActiveTab(signedIn.role === 'agent' ? 'deliveries' : 'overview');
+    } catch (err) {
+      setError(err.message || 'Demo sign-in failed');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleLogout() {
+    setError('');
+    try {
+      await authApi.logout();
       setUser(null);
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Logout failed');
     }
+  }
+
+  if (loading) {
+    return (
+      <main className="login">
+        <div className="panel loading-card" role="status" aria-live="polite">
+          <div className="brand">LastMileIQ</div>
+          <p>Checking session with /api/auth/me…</p>
+        </div>
+      </main>
+    );
   }
 
   if (!user) {
     return (
       <main className="login">
-        <form className="panel" onSubmit={submit}>
+        <form className="panel" onSubmit={handleLogin}>
           <div className="brand">LastMileIQ</div>
-          <h1>Delivery operations</h1>
-          <p>Sign in to your local workspace.</p>
+          <h1>Delivery Operations Portal</h1>
+          <p>
+            Sign in with your FastAPI owner or delivery agent credentials. Relative <code>/api</code>{' '}
+            requests proxy to <code>http://localhost:8000</code>.
+          </p>
+
           <label>
             Username
-            <input name="username" autoComplete="username" placeholder="owner-demo or agent-demo" required />
+            <input name="username" autoComplete="username" placeholder="owner-demo" required />
           </label>
+
           <label>
             Password
-            <input name="password" type="password" autoComplete="current-password" required />
+            <input
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              placeholder="Enter password"
+              required
+            />
           </label>
+
+          <label>
+            Fallback role (used only if backend is offline)
+            <select name="role" defaultValue="owner">
+              <option value="owner">Owner (Operations Manager)</option>
+              <option value="agent">Agent (Delivery Partner)</option>
+            </select>
+          </label>
+
           {error && (
             <div role="alert" className="error">
               {error}
             </div>
           )}
-          <button disabled={loading}>{loading ? 'Please wait…' : 'Sign in'}</button>
-          <p className="hint">
-            Mode: {health ? `${health.mode} (${health.adapters?.storage?.backend || 'sqlite'})` : 'local'} · Demo accounts: <code>owner-demo</code> / <code>agent-demo</code>
-          </p>
+
+          <button disabled={submitting}>{submitting ? 'Signing in…' : 'Sign in'}</button>
+
+          <div className="demo-login">
+            <p className="hint">Quick Role Sign-In (for local demo):</p>
+            <div className="demo-buttons">
+              <button
+                type="button"
+                className="secondary"
+                disabled={submitting}
+                onClick={() => quickDemoLogin('owner-demo', 'owner')}
+              >
+                Owner Demo
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={submitting}
+                onClick={() => quickDemoLogin('agent-demo', 'agent')}
+              >
+                Agent Demo
+              </button>
+            </div>
+          </div>
         </form>
       </main>
     );
   }
 
+  const tabs = user.role === 'owner' ? OWNER_TABS : user.role === 'agent' ? AGENT_TABS : [];
+  const sourceBadge =
+    dataSource === 'fallback'
+      ? 'Temporary Mock Data (Backend Offline)'
+      : 'Connected: /api -> localhost:8000';
+
   return (
     <>
       <header>
         <div className="brand-wrap">
-          <span className="brand">LastMileIQ</span>
-          {health && (
-            <span className="mode-badge">
-              {health.mode} · {health.adapters?.storage?.backend}
-            </span>
-          )}
-        </div>
-        <div className="user">
-          <span>
-            {user.role} · {user.username}
+          <div className="brand">LastMileIQ</div>
+          <span className={`mode-badge ${dataSource === 'fallback' ? 'mode-fallback' : 'mode-local'}`}>
+            {sourceBadge}
           </span>
-          <button className="secondary" onClick={logout}>
+        </div>
+
+        <nav className="nav-tabs" aria-label="Role navigation">
+          {tabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={`nav-tab ${activeTab === tab.id ? 'active' : ''}`}
+              aria-current={activeTab === tab.id ? 'page' : undefined}
+              onClick={() => setActiveTab(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="user">
+          <span className="role-chip">{user.role.toUpperCase()}</span>
+          <span>{user.username}</span>
+          <button type="button" className="secondary" onClick={handleLogout}>
             Sign out
           </button>
         </div>
       </header>
+
       {error && (
-        <div role="alert" className="error">
+        <div role="alert" className="error container-alert">
           {error}
         </div>
       )}
+
       {user.role === 'owner' ? (
-        <Dashboard health={health} />
+        <Dashboard activeTab={activeTab} dataSource={dataSource} />
+      ) : user.role === 'agent' ? (
+        <AgentWorkspace activeTab={activeTab} dataSource={dataSource} user={user} />
       ) : (
         <main>
           <section className="panel">
-            <h1>{user.role === 'agent' ? 'Agent workspace' : 'Access not assigned'}</h1>
-            <p>
-              {user.role === 'agent'
-                ? 'Agent login is working. Delivery actions and offline sync are scheduled for Phase 4.'
-                : 'Ask the administrator to assign an owner or agent role.'}
-            </p>
+            <h1>Role not recognized</h1>
+            <p>Account role "{user.role}" does not have workspace access.</p>
           </section>
         </main>
       )}
     </>
+  );
+}
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <Routes>
+        <Route path="/reschedule/:id" element={<CustomerReschedulePage />} />
+        <Route path="*" element={<AuthenticatedApp />} />
+      </Routes>
+    </BrowserRouter>
   );
 }
