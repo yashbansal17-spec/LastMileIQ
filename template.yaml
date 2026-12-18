@@ -152,6 +152,14 @@ Resources:
         Detail:
           Type: HttpApi
           Properties: {ApiId: !Ref DeliveryApi, Path: '/orders/{id}', Method: GET}
+  RiskEngineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/src/
+      Handler: risk_lambda.lambda_handler
+      Timeout: 10
+      MemorySize: 128
+      Description: Deterministic weather-aware delivery risk scoring Lambda
 Outputs:
   ApiUrl:
     Value: !Sub 'https://${DeliveryApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
@@ -167,3 +175,7 @@ Outputs:
     Value: !Ref OrderEvents
   ForecastsTable:
     Value: !Ref Forecasts
+  RiskEngineFunctionName:
+    Value: !Ref RiskEngineFunction
+  RiskEngineFunctionArn:
+    Value: !GetAtt RiskEngineFunction.Arn

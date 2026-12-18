@@ -1,21 +1,63 @@
 # Shared API and schema contract
 
 ## Rules
-- API Gateway HTTP API v2, Authorization: Bearer Cognito access token.
-- All existing routes are owner only. Agent-specific access must be introduced explicitly in Phase 4. Never rely on frontend role checks alone.
-- Return JSON with an error field on failure, standard 400/403/404/409/500 status codes.
-- date = YYYY-MM-DD, slotStart = HH:MM Asia/Kolkata. UTC ISO timestamps for createdAt/updatedAt/serverTime.
-- Concurrency: version starts at 1. Future mutations require expected version and increment atomically. A create writes Order + Slot booking + OrderEvent in one DynamoDB transaction.
+- Hybrid local-first architecture: local development runs FastAPI + SQLite + local role-based auth on `http://localhost:8000`, with React + Vite on `http://localhost:5173` proxying `/api/*` requests.
+- AWS integrations (Lambda, DynamoDB, Cognito, SQS, SNS, DLQ, CloudWatch) are selected via backend service adapters and never required for local startup or on the frontend.
+- All order/admin routes are `owner` only unless explicitly opened to `agent` (Phase 4) or verified reschedule token (Phase 3). Never rely on frontend role checks alone.
+- Return JSON with an `error` field on failure, standard `400/401/403/404/409/500` status codes.
+- `date` = `YYYY-MM-DD`, `slotStart` = `HH:MM` Asia/Kolkata. UTC ISO timestamps for `createdAt`/`updatedAt`/`serverTime`.
+- Concurrency: `version` starts at `1`. Future mutations require expected version and increment atomically. Creating an order writes `Order` + `Slot` booking + `OrderEvent` in a single atomic transaction (SQLite transaction locally; DynamoDB `transact_write_items` in AWS mode).
 
-## Phase 1 routes
-| Method | Endpoint | Request | Success |
-|---|---|---|---|
-| POST | /orders | name, contact, address, lat, lng, date, slotStart; optional sample boolean | 201 order |
-| POST | /orders/import | {csv: string, sample: boolean} | 200 {created,orderIds,errors} |
-| GET | /orders?date=YYYY-MM-DD | - | 200 {items,counts:{total,delivered}} |
-| GET | /orders/{id} | - | 200 order |
+## Phase 1 routes (Local FastAPI `/api/*` & AWS HTTP API v2)
+| Method | Local Endpoint | Auth | Request | Success |
+|---|---|---|---|---|
+| GET | /api/health | Public | - | `200 {status, mode, adapters, awsEnabled, timestamp}` |
+| POST | /api/auth/login | Public | `{username, password}` | `200 {token, user:{id,username,displayName,role,authMode}}` |
+| GET | /api/auth/me | Bearer | - | `200 {user:{id,username,displayName,role,authMode}}` |
+| POST | /api/auth/logout | Public/Bearer | - | `200 {ok:true}` |
+| POST | /api/orders | Owner | `name, contact, address, lat, lng, date, slotStart; optional sample boolean` | `201 order` |
+| POST | /api/orders/import | Owner | `{csv: string, sample: boolean}` | `200 {created,orderIds,errors}` |
+| GET | /api/orders?date=YYYY-MM-DD | Owner | - | `200 {items,counts:{total,delivered,highRisk,mediumRisk,lowRisk,unknownRisk,rescheduled},riskProvider}` |
+| GET | /api/orders/{id} | Owner | - | `200 order` |
 
-CSV header names exactly: name,contact,address,lat,lng,date,slotStart. Coordinates must be decimal numeric in appropriate bounds. Maximum 50 data rows. CSV validation rejects entire upload before writing; runtime failures can be partial.
+## Phase 2 Weather & Risk routes
+| Method | Local Endpoint | Auth | Request | Success |
+|---|---|---|---|---|
+| GET | /api/weather?date=YYYY-MM-DD&refresh=false | Owner | - | `200 {forecasts,count,refresh,riskProvider}` |
+| POST | /api/weather/refresh?date=YYYY-MM-DD | Owner | - | `200 {checkedCells,refreshedCells,failedCells,preservedFallbackUsed,updatedOrders,riskExecution}` |
+| POST | /api/simulate | Owner | `{locationCell?,lat?,lng?,hour?,date?,slotStart?,visibilityM?,clear?}` | `200 {locationCell,hour,clear,forecast,updatedOrders,items,riskExecution}` |
+
+## Phase 3 Customer Rescheduling & Slot Recommendation routes
+| Method | Local Endpoint | Auth | Request | Success |
+|---|---|---|---|---|
+| POST | /api/orders/{id}/reschedule-link | Owner | - | `200 {orderId,token,rescheduleUrl,expiresAt}` |
+| GET | /api/reschedule/{id}?token=... | Public (token) | - | `200 {orderId,customerName,address,lat,lng,date,slotStart,risk,riskScore,riskReason,recommendations,...}` |
+| POST | /api/reschedule/{id} | Public (token) | `{token,action:'confirm'|'reschedule'|'correct_address',newDate?,newSlotStart?,address?,lat?,lng?}` | `200 {action,order,riskExecution}` |
+
+Phase 3 rules:
+- Only SHA-256 token hash and UTC expiry are stored on `orders`; raw tokens are never logged or persisted.
+- Invalid, wrong-order, or already-used tokens return `403`; expired tokens return `410`; full target slots return `409`.
+- Address updates require valid `lat` and `lng` coordinates.
+- Slot reservation (`booked < capacity`), previous slot release, order version increment, token invalidation, risk recalculation, and audit event insertion occur in one SQLite transaction.
+
+## Phase 4 Delivery Agent & Offline Synchronization routes
+| Method | Local Endpoint | Auth | Request | Success |
+|---|---|---|---|---|
+| GET | /api/agents | Owner | - | `200 {agents:[{id,username,displayName}]}` |
+| POST | /api/orders/{id}/assign | Owner | `{agentId?,agentUsername?}` | `200 order` |
+| GET | /api/agent/orders?date=YYYY-MM-DD | Agent | - | `200 {items,counts:{total,pending,dispatched,delivered,failed}}` |
+| POST | /api/sync | Agent | `{events:[{eventId,orderId,expectedVersion,action:'dispatch'\|'deliver'\|'fail',reason?,deviceTime}]}` | `200 {results,summary:{applied,duplicate,conflict,rejected},riskExecution}` |
+
+Phase 4 rules:
+- Agents only see and mutate deliveries assigned to their `agentId` (`user.id`).
+- Delivery statuses: `pending`, `dispatched`, `delivered`, `failed`.
+- Allowed failure reasons for `fail`: `Customer unavailable`, `Incorrect address`, `Heavy fog` (normalized to `customer_unavailable`, `incorrect_address`, `heavy_fog`).
+- `fail` increments `failedAttempts`, flags `incompleteAddress` when `Incorrect address`, recalculates risk via the active risk engine, and issues an expiring customer reschedule link (`rescheduleOffered: true`, `rescheduleUrl`, `rescheduleExpiresAt`).
+- Each sync event is deduplicated by `(orderId, eventId)` and guarded by `expectedVersion` in a single SQLite transaction; outcomes are `applied`, `duplicate`, `conflict`, or `rejected`.
+
+Note: AWS API Gateway Lambda handler (`backend/src/handler.py`) continues to support `/orders`, `/orders/import`, and `/orders/{id}` with Cognito JWT claims.
+
+CSV header names exactly: `name,contact,address,lat,lng,date,slotStart`. Coordinates must be decimal numeric in appropriate bounds. Maximum 50 data rows. CSV validation rejects entire upload before writing; runtime failures can be partial.
 
 ## DynamoDB
 - Orders: PK orderId string; GSI DateSlotIndex (date HASH, slotStart RANGE); fields name, contact, address, lat, lng, date, slotStart, status, riskScore, risk, riskReason (list of strings), failedAttempts, customerConfirmed, version, isSample, createdAt, updatedAt. Future fields: rescheduleTokenHash, tokenExpiry, agentId, incompleteAddress, rescheduledAt, forecastFetchedAt, forecastSource.

@@ -1,27 +1,93 @@
-# LastMileIQ — Phase 1 starter
+# LastMileIQ — Phase 1 Hybrid Foundation
 
-Weather-aware last-mile delivery platform for the Winter and Festive Season hackathon.
-This repository implements the foundation, not the entire hackathon submission.
-See docs/BUILD_PROMPTS.md, docs/TEAM_PLAN.md and docs/API_CONTRACT.md for subsequent steps.
+Weather-aware last-mile delivery intelligence platform built with a **hybrid local-first architecture** and progressive AWS integration.
 
-## Architecture
+See [docs/API_CONTRACT.md](docs/API_CONTRACT.md), [docs/TEAM_PLAN.md](docs/TEAM_PLAN.md), and [docs/BUILD_PROMPTS.md](docs/BUILD_PROMPTS.md) for the full 7-phase roadmap and coordination plan.
 
-```mermaid
-flowchart LR
-    O[Owner / React dashboard] --> C[Cognito]
-    A[Agent / React login] --> C
-    O --> G[API Gateway HTTP API]
-    C --> G
-    G --> L[Orders Lambda / Python 3.12]
-    L --> D[(Orders)]
-    L --> S[(Slots)]
-    L --> E[(OrderEvents)]
-    F[(Forecasts - reserved for Phase 2)]
+## Architecture (Phase 1)
+
+- **Local-first default (no AWS credentials required):**
+  - **Backend (`http://localhost:8000`)**: Modular FastAPI + Python 3.12 + SQLite + SQLAlchemy (`models/`, `schemas/`, `repositories/`, `services/`, `routers/`) with local role-based PBKDF2/HMAC authentication (`backend/src/app.py`).
+  - **Frontend (`http://localhost:5173`)**: React + Vite with `/api` proxy (`frontend/vite.config.js`), requiring zero AWS credentials, Cognito IDs, or API Gateway URLs.
+  - **Repository & service interfaces (`backend/src/repositories/`, `backend/src/services/`)**: Swappable storage (`sqlite` / `dynamodb`), auth (`local` / `cognito`), and explicitly labelled local fallbacks for Phase 2–6 capabilities (`local_fallback`, `local_haversine`).
+- **Progressive AWS target (`template.yaml`, `backend/src/handler.py`, `backend/src/repository.py`)**:
+  - AWS SAM stack with API Gateway HTTP API v2, Lambda Python 3.12, Cognito, and DynamoDB (`Orders`, `Slots`, `OrderEvents`, `Forecasts`).
+
+## Quick Start (Local-First — No AWS Required)
+
+### 1. Backend (`http://localhost:8000`)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+
+# Initialize or migrate SQLite tables (users, orders, slots, order_events, forecasts, schema_migrations)
+.\.venv\Scripts\python.exe scripts/migrate_db.py
+.\.venv\Scripts\python.exe scripts/init_db.py
+
+# Seed development-only demo accounts (owner-demo, agent-demo)
+.\.venv\Scripts\python.exe scripts/seed_demo_users.py
+
+# Start FastAPI server on http://127.0.0.1:8000
+.\.venv\Scripts\python.exe backend/run_local.py
 ```
 
-Future services: EventBridge schedules -> forecasts Lambda -> Open-Meteo;
-SQS -> notification Lambda -> SNS with a DLQ and CloudWatch alarm;
-Amazon Location Service travel-distance matrix; customer token and offline sync APIs.
+By default in `local` mode:
+- SQLite database is created at `backend/lastmileiq.db`.
+- Local demo users are seeded on startup:
+  - `owner-demo` (role: `owner`, default local password: `OwnerDemo!2026`)
+  - `agent-demo` (role: `agent`, default local password: `AgentDemo!2026`)
+- Override defaults via `backend/.env` (see `backend/.env.example`).
+
+### 2. Frontend (`http://localhost:5173`)
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` and sign in as `owner-demo`. Vite proxies all `/api/*` requests to `http://localhost:8000`.
+Select date `2026-12-20` and import `data/sample_orders.csv` to verify 15 sample orders, atomic slot booking, and risk status (`unknown` in Phase 1).
+
+### 3. Run Tests
+
+From repository root:
+
+```powershell
+# Existing AWS foundation unit tests (unittest + FakeRepo)
+.\.venv\Scripts\python.exe -m unittest backend/tests/test_foundation.py -v
+
+# Local FastAPI + SQLite + local auth + adapter tests (pytest)
+.\.venv\Scripts\python.exe -m pytest backend/tests -v
+
+# Frontend unit tests
+cd frontend
+npm test
+```
+
+### 4. Phase 2: Weather Intelligence & Risk Engine (Local vs AWS Lambda)
+
+- **Local Mode (default, no AWS credentials required):**
+  - `RISK_PROVIDER=local` uses [risk_engine.py](backend/src/risk_engine.py) via `LocalRiskService` without importing `boto3`.
+  - `APScheduler` refreshes Open-Meteo hourly visibility forecasts every 60 minutes; if Open-Meteo fails, the last cached forecast in SQLite is preserved and labelled `stale_cache`.
+  - Use `POST /api/simulate` (or the Weather & Fog Risk Simulator panel in the Owner Dashboard) to simulate fog visibility and verify instant risk recalculation.
+- **Actual AWS Lambda Mode (opt-in after `sam deploy`):**
+  1. Deploy the SAM stack (`sam validate --lint`, `sam build`, `sam deploy`).
+  2. Read the `RiskEngineFunctionName` output from CloudFormation.
+  3. Set backend environment variables in `backend/.env` (never commit AWS credentials):
+     ```dotenv
+     RISK_PROVIDER=aws
+     RISK_LAMBDA_FUNCTION_NAME=<RiskEngineFunctionName>
+     RISK_LAMBDA_TIMEOUT_SECONDS=5.0
+     RISK_LAMBDA_ALLOW_FALLBACK=true
+     AWS_REGION=ap-south-1
+     ```
+  4. Configure local AWS CLI/SSO credentials (`aws sso login --profile lastmileiq` + `$env:AWS_PROFILE="lastmileiq"`) and restart `backend/run_local.py`. Responses will report `executedOn: "aws_lambda"` (`isAws: true`), or `executedOn: "local_fallback"` (`fallbackUsed: true`) if Lambda invocation fails.
+
+---
+
+## AWS SAM Deployment Reference (Optional / Progressive AWS Mode)
 
 ## 1. Install and verify prerequisites (Windows PowerShell)
 
